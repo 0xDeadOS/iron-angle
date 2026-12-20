@@ -4,6 +4,8 @@ export type ArmorMaterial = 'RHA' | 'CAST' | 'COMPOSITE';
 
 export type ArmorZone = 'front' | 'left' | 'right' | 'rear';
 
+export type ArmorComponent = 'hull' | 'turret';
+
 export type ModuleType = 'ammoRack' | 'engine' | 'gun' | 'tracks';
 
 export interface ArmorPlate {
@@ -43,6 +45,28 @@ export type PenetrationOutcome =
   | 'HE_SPLASH'
   | 'ERA_BLOCKED';
 
+export interface SpallImpactGeometry {
+  entryPos: { x: number; y: number };
+  shotDir: { x: number; y: number };
+  tank: {
+    pos: { x: number; y: number };
+    hullAngle: number;
+    turretAngle: number;
+    halfW: number;
+    halfH: number;
+    turretHalfW: number;
+    turretHalfH: number;
+    modules: Record<ModuleType, number>;
+  };
+}
+
+export interface SpallRayRecord {
+  from: { x: number; y: number };
+  to: { x: number; y: number };
+  isCore: boolean;
+  hitModule: ModuleType | null;
+}
+
 export interface ImpactContext {
   shell: ShellSpec;
   distanceMeters: number;
@@ -50,10 +74,18 @@ export interface ImpactContext {
   impactAngleDeg: number;
   plate: ArmorPlate;
   targetModules: Record<ModuleType, number>;
+  component?: ArmorComponent;
+  spall?: SpallImpactGeometry;
+}
+
+export interface ModuleHitDetail {
+  module: ModuleType;
+  damage: number;
 }
 
 export interface PenetrationResult {
   outcome: PenetrationOutcome;
+  component: ArmorComponent;
   zone: ArmorZone;
   nominalArmorMm: number;
   plateSlopeDeg: number;
@@ -69,13 +101,18 @@ export interface PenetrationResult {
   hpDamage: number;
   moduleDamaged: ModuleType | null;
   moduleDamageAmount: number;
+  moduleHits?: ModuleHitDetail[];
+  spallConeAngleDeg?: number;
+  spallRays?: SpallRayRecord[];
   ricochetAngleDeg: number | null;
 }
 
 export type AimVerdict = 'PEN' | 'BORDERLINE' | 'NON_PEN' | 'RICOCHET' | 'SPLASH';
 
 export interface AimPreview {
+  component: ArmorComponent;
   zone: ArmorZone;
+  caliberMm: number;
   distanceMeters: number;
   horizontalAngleDeg: number;
   totalImpactAngleDeg: number;
@@ -92,6 +129,11 @@ export const ZONE_NAMES_RU: Record<ArmorZone, string> = {
   left: 'Левый борт',
   right: 'Правый борт',
   rear: 'Корма',
+};
+
+export const COMPONENT_NAMES_RU: Record<ArmorComponent, string> = {
+  hull: 'Корпус',
+  turret: 'Башня',
 };
 
 export const MATERIAL_NAMES_RU: Record<ArmorMaterial, string> = {

@@ -3,9 +3,10 @@ import {
   computeEffectiveArmorMm,
   computeEffectivePenetration,
   evaluateArmorHit,
+  evaluateHeSplash,
   previewAimShot,
 } from './armorEngine';
-import { SHELLS } from './shells';
+import { createScaledShell, SHELLS } from './shells';
 import type { ArmorPlate, ModuleType } from './types';
 
 const FULL_MODULES: Record<ModuleType, number> = {
@@ -46,13 +47,13 @@ describe('armorEngine', () => {
     );
 
     expect(result.outcome).toBe('PENETRATION');
+    expect(result.component).toBe('hull');
     expect(result.effectiveArmorMm).toBe(100);
     expect(result.hpDamage).toBeGreaterThan(0);
   });
 
   it('doubles effective thickness at 60° effective angle and blocks marginal shots', () => {
     const plate = makePlate({ nominalMm: 100, slopeDeg: 0 });
-    // AP has 5° normalization, so impact at 65° -> 60° effective angle -> 200mm effective armor
     const result = evaluateArmorHit(
       {
         shell: SHELLS.AP,
@@ -61,7 +62,7 @@ describe('armorEngine', () => {
         plate,
         targetModules: FULL_MODULES,
       },
-      () => 0.99 // avoid ricochet roll between 60 and 70 deg? Wait: rng=0.99 gives chance 0.5 < 0.99 -> no ricochet
+      () => 0.99
     );
 
     expect(result.effectiveAngleDeg).toBe(60);
@@ -110,7 +111,6 @@ describe('armorEngine', () => {
   });
 
   it('applies 3x caliber overmatch to defeat auto-ricochet on thin angled armor', () => {
-    // 105mm shell vs 30mm plate => 105 >= 3 * 30 = 90 => overmatch tier 3
     const result = evaluateArmorHit(
       {
         shell: SHELLS.AP,
@@ -124,7 +124,41 @@ describe('armorEngine', () => {
 
     expect(result.overmatchTier).toBe(3);
     expect(result.outcome).toBe('PENETRATION');
-    expect(result.normalizationAppliedDeg).toBe(10); // 5° * 2
+    expect(result.normalizationAppliedDeg).toBe(10);
+  });
+
+  it('differentiates 76mm vs 130mm guns on 2x/3x caliber overmatch against 40mm armor', () => {
+    const plate40 = makePlate({ nominalMm: 40, slopeDeg: 0 });
+    const shell76 = createScaledShell(SHELLS.AP, -15, 0.72, 76);
+    const shell130 = createScaledShell(SHELLS.AP, 32, 1.45, 130);
+
+    // 76mm vs 40mm -> 76 < 80 -> tier 0 -> auto-ricochet at 74°
+    const res76 = evaluateArmorHit(
+      {
+        shell: shell76,
+        distanceMeters: 100,
+        impactAngleDeg: 74,
+        plate: plate40,
+        targetModules: FULL_MODULES,
+      },
+      midRng
+    );
+    expect(res76.overmatchTier).toBe(0);
+    expect(res76.outcome).toBe('RICOCHET');
+
+    // 130mm vs 40mm -> 130 >= 120 -> tier 3 -> no ricochet, penetrates!
+    const res130 = evaluateArmorHit(
+      {
+        shell: shell130,
+        distanceMeters: 100,
+        impactAngleDeg: 74,
+        plate: plate40,
+        targetModules: FULL_MODULES,
+      },
+      midRng
+    );
+    expect(res130.overmatchTier).toBe(3);
+    expect(res130.outcome).toBe('PENETRATION');
   });
 
   it('APCR loses penetration over 400m while HEAT stays constant', () => {
@@ -174,6 +208,69 @@ describe('armorEngine', () => {
     expect(result.hpDamage).toBeGreaterThanOrEqual(15);
   });
 
+  it('evaluateHeSplash scales damage by distance and ignores targets outside splashRadius', () => {
+    const plate = makePlate({ zone: 'left', nominalMm: 60, slopeDeg: 10 });
+    const closeSplash = evaluateHeSplash(SHELLS.HE, 8, plate, midRng, 'hull', FULL_MODULES);
+    const farSplash = evaluateHeSplash(SHELLS.HE, 45, plate, midRng, 'hull', FULL_MODULES);
+    const outOfRange = evaluateHeSplash(
+      SHELLS.HE,
+      SHELLS.HE.splashRadius + 5,
+      plate,
+      midRng,
+      'hull',
+      FULL_MODULES
+    );
+
+    expect(closeSplash.outcome).toBe('HE_SPLASH');
+    expect(farSplash.outcome).toBe('HE_SPLASH');
+    expect(closeSplash.hpDamage).toBeGreaterThan(farSplash.hpDamage);
+    expect(outOfRange.outcome).toBe('NON_PENETRATION');
+    expect(outOfRange.hpDamage).toBe(0);
+  });
+
+  it('skips destroyed targetModules (0%) and selects an intact module or null', () => {
+    const brokenGunAndTracks: Record<ModuleType, number> = {
+      ammoRack: 100,
+      engine: 100,
+      gun: 0,
+      tracks: 0,
+    };
+
+    const result = evaluateArmorHit(
+      {
+        shell: SHELLS.AP,
+        distanceMeters: 50,
+        impactAngleDeg: 0,
+        plate: makePlate({ zone: 'front', nominalMm: 80 }),
+        targetModules: brokenGunAndTracks,
+        component: 'turret',
+      },
+      () => 0.1 // would normally roll 'gun' on turret front, but gun is 0
+    );
+
+    expect(result.component).toBe('turret');
+    expect(result.outcome).toBe('PENETRATION');
+    expect(result.moduleDamaged).toBe('ammoRack');
+
+    const allBroken: Record<ModuleType, number> = {
+      ammoRack: 0,
+      engine: 0,
+      gun: 0,
+      tracks: 0,
+    };
+    const noModResult = evaluateArmorHit(
+      {
+        shell: SHELLS.AP,
+        distanceMeters: 50,
+        impactAngleDeg: 0,
+        plate: makePlate({ zone: 'front', nominalMm: 80 }),
+        targetModules: allBroken,
+      },
+      () => 0.1
+    );
+    expect(noModResult.moduleDamaged).toBeNull();
+  });
+
   it('composite and spaced armor provide extra protection against HEAT', () => {
     const compPlate = makePlate({
       nominalMm: 100,
@@ -188,10 +285,12 @@ describe('armorEngine', () => {
     expect(vsHEAT).toBeGreaterThan(vsAP * 1.4);
   });
 
-  it('previewAimShot classifies verdicts accurately', () => {
+  it('previewAimShot classifies verdicts and propagates component & caliber', () => {
     const plate = makePlate({ nominalMm: 100, slopeDeg: 0 });
-    const penPreview = previewAimShot(SHELLS.AP, 50, 0, plate);
+    const penPreview = previewAimShot(SHELLS.AP, 50, 0, plate, 'turret');
     expect(penPreview.verdict).toBe('PEN');
+    expect(penPreview.component).toBe('turret');
+    expect(penPreview.caliberMm).toBe(105);
 
     const ricoPreview = previewAimShot(SHELLS.AP, 50, 75, plate);
     expect(ricoPreview.verdict).toBe('RICOCHET');

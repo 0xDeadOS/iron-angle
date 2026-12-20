@@ -5,14 +5,24 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "server": "node server/index.mjs",
-    "build": "tsc --noEmit && vite build",
+    "dev:all": "node scripts/dev.mjs",
+    "server": "tsx server/src/index.ts",
+    "server:build": "esbuild server/src/index.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/index.mjs",
+    "start": "node dist-server/index.mjs",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit",
+    "lint": "eslint .",
+    "loadtest": "tsx scripts/load-test.ts",
+    "build": "npm run typecheck && vite build && npm run server:build",
     "preview": "vite preview",
     "test": "vitest run"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@types/ws": "^8.18.2",
+    "eslint": "^10.2.1",
+    "tsx": "^4.21.0",
     "typescript": "^5.7.2",
+    "typescript-eslint": "^8.58.2",
     "vite": "^6.0.5",
     "vitest": "^2.1.8"
   },

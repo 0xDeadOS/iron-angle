@@ -1,49 +1,96 @@
-import { evaluateArmorHit, previewAimShot } from '../ballistics/armorEngine';
-import { createScaledShell, SHELLS } from '../ballistics/shells';
-import type { AimPreview, ArmorZone, ShellType } from '../ballistics/types';
-import { MODULE_NAMES_RU } from '../ballistics/types';
-import { sound } from './audio';
+import {
+  evaluateArmorHit,
+  evaluateHeSplash,
+  previewAimShot,
+} from '../shared/ballistics/armorEngine';
+import {
+  applyCustomRulesToTank,
+  resolveTankShell,
+  type CustomRulesConfig,
+} from '../shared/ballistics/customRules';
+import { createScaledShell, SHELLS } from '../shared/ballistics/shells';
+import type {
+  AimPreview,
+  ArmorComponent,
+  ArmorZone,
+  ModuleType,
+  PenetrationResult,
+  ShellSpec,
+  ShellType,
+  SpallRayRecord,
+} from '../shared/ballistics/types';
+import { MODULE_NAMES_RU } from '../shared/ballistics/types';
 import {
   add,
   clampAngleRad,
+  clampTurretToLimit,
+  getZoneFacingPoint,
   intersectSegmentOBB,
   intersectSegmentRect,
+  intersectSegmentTank,
   len,
+  lerp,
+  lerpAngleRad,
   normalize,
+  pointInOBB,
   reflect,
-  resolveCircleRect,
   scale,
   sub,
-} from './geometry';
-import { createTank } from './tanks';
-import type { NetFirePayload, NetHitPayload, NetTankState } from '../network/protocol';
+} from '../shared/geometry';
+import {
+  COMBAT_OBSTACLES,
+  getMapById,
+  METERS_PER_UNIT,
+  SANDBOX_OBSTACLES,
+  WORLD_HEIGHT,
+  WORLD_WIDTH,
+  type MapId,
+} from '../shared/maps';
 import type {
-  FloatingText,
+  RoomStatePayload,
+  ServerFireEvent,
+  ServerHitEvent,
+} from '../shared/protocol';
+import {
+  applyRepairKit,
+  applyShellSelection,
+  constrainTankToWorld,
+  createWreckFromTank,
+  findTankProjectileHit,
+  getTankReloadMultiplier,
+  getTankSpeedMultiplier,
+  resolveTankOverlaps,
+  stepTankInput,
+  stepTankStatusTimers,
+} from '../shared/simulation';
+import { createTank } from '../shared/tanks';
+import type {
+  ControlZoneState,
   GameMode,
   HitReport,
+  KillFeedItem,
   Obstacle,
-  Particle,
+  PlayerInput,
+  PlayerScoreRow,
   Projectile,
+  PvpMode,
+  SnapshotTank,
   TankBlueprintId,
   TankEntity,
   UpgradeOption,
   Vec2,
-} from './types';
+  WorldSnapshot,
+  WreckEntity,
+} from '../shared/types';
+import {
+  aimAndMaybeFireAi,
+  spawnPveWave,
+  updateAiCombatTank,
+} from './aiController';
+import { sound } from './audio';
+import { EffectsManager } from './effects';
 
-export const WORLD_WIDTH = 1400;
-export const WORLD_HEIGHT = 900;
-/** 1 world unit = 0.4 meters -> combat distances span ~50m to ~520m */
-export const METERS_PER_UNIT = 0.4;
-
-const COMBAT_OBSTACLES: Obstacle[] = [
-  { x: 340, y: 200, w: 110, h: 48 },
-  { x: 950, y: 200, w: 110, h: 48 },
-  { x: 340, y: 652, w: 110, h: 48 },
-  { x: 950, y: 652, w: 110, h: 48 },
-  { x: 660, y: 380, w: 80, h: 140 },
-];
-
-const SANDBOX_OBSTACLES: Obstacle[] = [];
+export { WORLD_WIDTH, WORLD_HEIGHT, METERS_PER_UNIT };
 
 export interface AimRayResult {
   origin: Vec2;
@@ -58,41 +105,74 @@ export interface EngineCallbacks {
   onWaveClear: (wave: number, options: UpgradeOption[]) => void;
   onGameOver: (wave: number, kills: number) => void;
   onStateChange: () => void;
-  onMpState?: (state: NetTankState) => void;
-  onMpFire?: (payload: NetFirePayload) => void;
-  onMpHit?: (payload: NetHitPayload) => void;
-  onMpMatchEnd?: (won: boolean) => void;
+  onMpInput?: (input: PlayerInput) => void;
 }
+
+const MAX_HIT_HISTORY = 15;
+const MP_FIXED_DT = 1 / 30;
+const MP_INTERP_DELAY_MS = 85;
 
 export class GameEngine {
   public mode: GameMode = 'combat';
+  public worldWidth = WORLD_WIDTH;
+  public worldHeight = WORLD_HEIGHT;
+  public currentMapId: MapId = 'industrial';
+
   public player: TankEntity;
   public enemies: TankEntity[] = [];
   public projectiles: Projectile[] = [];
-  public particles: Particle[] = [];
-  public floatingTexts: FloatingText[] = [];
   public obstacles: Obstacle[] = COMBAT_OBSTACLES;
+  public wrecks: WreckEntity[] = [];
+  public effects = new EffectsManager();
 
   public wave = 1;
   public kills = 0;
   public paused = false;
   public gameOver = false;
-  public screenShake = 0;
 
   public repairCooldown = 0;
   public readonly repairMaxCooldown = 14;
 
   public sandboxTargetType: TankBlueprintId = 'enemy_medium';
   public sandboxTargetFire = false;
+  public customRules: CustomRulesConfig | null = null;
+  public xrayEnabled = false;
+  public heatmapEnabled = false;
+  public lastSpallViz: { rays: SpallRayRecord[]; ttl: number } | null = null;
+
+  // Authoritative Multiplayer state
+  public localPlayerId: string | null = null;
+  public pvpMode: PvpMode = 'ffa';
+  public controlZone: ControlZoneState | null = null;
+  public killFeed: KillFeedItem[] = [];
+  public scoreboard: PlayerScoreRow[] = [];
+  public matchTimeLeftSec = 0;
+  public teamScores = { red: 0, blue: 0 };
+  public respawnTimer = 0;
+  public friendlyFire = false;
 
   public mouseWorld: Vec2 = { x: WORLD_WIDTH * 0.65, y: WORLD_HEIGHT * 0.5 };
   public aimRay: AimRayResult | null = null;
   public lastReport: HitReport | null = null;
+  public hitHistory: HitReport[] = [];
 
   private keys = new Set<string>();
   private mouseDown = false;
   private projSeq = 1;
-  private netSyncTimer = 0;
+  private wreckSeq = 1;
+  private reportSeq = 1;
+  private fireParticleTimers = new Map<string, number>();
+
+  // Client prediction & interpolation state
+  private inputSeq = 0;
+  private pendingInputs: PlayerInput[] = [];
+  private mpStepAccum = 0;
+  private pendingShellSwitch: ShellType | null = null;
+  private pendingRepair = false;
+  private snapshotBuffer: WorldSnapshot[] = [];
+  private serverTimeOffsetMs = 0;
+  private hasTimeOffset = false;
+
   private callbacks: EngineCallbacks;
 
   constructor(callbacks: EngineCallbacks) {
@@ -101,20 +181,32 @@ export class GameEngine {
     this.startCombat();
   }
 
+  public get screenShake(): number {
+    return this.effects.screenShake;
+  }
+
   public setMode(mode: GameMode): void {
     this.mode = mode;
     this.projectiles = [];
-    this.particles = [];
-    this.floatingTexts = [];
+    this.wrecks = [];
+    this.killFeed = [];
+    this.scoreboard = [];
+    this.controlZone = null;
+    this.effects.clear();
     this.paused = false;
     this.gameOver = false;
-    this.screenShake = 0;
+    this.pendingInputs = [];
+    this.snapshotBuffer = [];
+    this.hasTimeOffset = false;
+    this.localPlayerId = null;
 
     if (mode === 'combat') {
       this.startCombat();
     } else if (mode === 'sandbox') {
       this.startSandbox();
     } else {
+      this.worldWidth = WORLD_WIDTH;
+      this.worldHeight = WORLD_HEIGHT;
       this.obstacles = COMBAT_OBSTACLES;
       this.enemies = [];
       this.paused = true;
@@ -122,148 +214,343 @@ export class GameEngine {
     this.callbacks.onStateChange();
   }
 
-  public startMultiplayerMatch(
-    side: 0 | 1,
-    localBlueprint: TankBlueprintId,
-    peerBlueprint: TankBlueprintId
-  ): void {
+  public startAuthoritativeMatch(room: RoomStatePayload, snapshot: WorldSnapshot): void {
     this.mode = 'multiplayer';
-    this.obstacles = COMBAT_OBSTACLES;
+    this.localPlayerId = room.yourId;
+    this.pvpMode = room.mode;
+    this.currentMapId = room.mapId;
+    this.friendlyFire = room.friendlyFire;
+    this.customRules = room.customRules;
+
+    const map = getMapById(room.mapId);
+    this.worldWidth = map.width;
+    this.worldHeight = map.height;
+    this.obstacles = map.obstacles;
+
     this.gameOver = false;
     this.paused = false;
     this.repairCooldown = 0;
+    this.respawnTimer = 0;
     this.projectiles = [];
-    this.particles = [];
-    this.floatingTexts = [];
-    this.netSyncTimer = 0;
+    this.wrecks = [];
+    this.killFeed = [];
+    this.effects.clear();
+    this.pendingInputs = [];
+    this.snapshotBuffer = [];
+    this.hasTimeOffset = false;
+    this.mpStepAccum = 0;
+    this.pendingShellSwitch = null;
+    this.pendingRepair = false;
 
-    const myPos = side === 0 ? { x: 180, y: WORLD_HEIGHT / 2 } : { x: WORLD_WIDTH - 180, y: WORLD_HEIGHT / 2 };
-    const peerPos = side === 0 ? { x: WORLD_WIDTH - 180, y: WORLD_HEIGHT / 2 } : { x: 180, y: WORLD_HEIGHT / 2 };
-    const myAngle = side === 0 ? 0 : Math.PI;
-    const peerAngle = side === 0 ? Math.PI : 0;
+    const localMember = room.players.find((p) => p.id === room.yourId);
+    this.player = createTank(
+      localMember?.blueprintId ?? 'player_mbt',
+      { x: this.worldWidth / 2, y: this.worldHeight / 2 },
+      0,
+      true,
+      room.yourId
+    );
+    this.player.team = localMember?.team ?? 'ffa';
+    this.player.callsign = localMember?.callsign ?? 'Вы';
+    applyCustomRulesToTank(this.player, this.customRules);
 
-    this.player = createTank(localBlueprint, myPos, myAngle, true);
-    const peer = createTank(peerBlueprint, peerPos, peerAngle, false);
-    this.enemies = [peer];
-    this.spawnText({ x: WORLD_WIDTH / 2, y: 120 }, 'БОЙ НАЧАЛСЯ!', '#38bdf8');
+    this.applyServerSnapshot(snapshot);
+    this.effects.spawnText(
+      { x: this.worldWidth / 2, y: 120 },
+      room.mode === 'teams' ? 'КОМАНДНЫЙ БОЙ!' : 'ВСЕ ПРОТИВ ВСЕХ!',
+      '#38bdf8',
+      `Карта: ${map.nameRu}`
+    );
     this.callbacks.onStateChange();
   }
 
-  public clearRemoteOpponent(): void {
+  public endAuthoritativeMatch(): void {
     if (this.mode === 'multiplayer') {
-      this.enemies = [];
-      this.projectiles = [];
-      this.paused = true;
+      this.gameOver = true;
       this.callbacks.onStateChange();
     }
   }
 
-  public applyRemoteState(state: NetTankState): void {
-    if (this.mode !== 'multiplayer') return;
-    let peer = this.enemies[0];
-    if (!peer || peer.blueprintId !== state.blueprintId) {
-      peer = createTank(state.blueprintId, { x: state.x, y: state.y }, state.hullAngle, false);
-      this.enemies = [peer];
-    }
-    peer.pos.x += (state.x - peer.pos.x) * 0.55;
-    peer.pos.y += (state.y - peer.pos.y) * 0.55;
-    peer.hullAngle = state.hullAngle;
-    peer.turretAngle = state.turretAngle;
-    peer.hp = state.hp;
-    peer.maxHp = state.maxHp;
-    peer.selectedShell = state.selectedShell;
-    peer.armor.front.eraCharges = state.eraFront;
-    peer.armor.front.maxEraCharges = state.maxEraFront;
-    peer.alive = state.alive;
-  }
-
-  public spawnRemoteFire(payload: NetFirePayload): void {
-    if (this.mode !== 'multiplayer') return;
-    const peer = this.enemies[0];
-    if (!peer) return;
-    const shell = createScaledShell(SHELLS[payload.shellType], payload.penBonusMm, payload.damageScale);
-    const speedUnits = shell.velocityMps * 0.92;
-    this.projectiles.push({
-      id: `rproj_${this.projSeq++}`,
-      ownerId: peer.id,
-      isPlayer: false,
-      shell,
-      pos: { ...payload.origin },
-      prevPos: { ...payload.origin },
-      vel: scale(payload.dir, speedUnits),
-      distanceTraveledUnits: 0,
-      remainingLifeSec: 2.2,
-      isRicochet: false,
-      bounceCount: 0,
+  private syncTankFromSnapshot(tank: TankEntity, s: SnapshotTank): void {
+    tank.pos.x = s.x;
+    tank.pos.y = s.y;
+    tank.hullAngle = s.hullAngle;
+    tank.turretAngle = s.turretAngle;
+    tank.hp = s.hp;
+    tank.maxHp = s.maxHp;
+    tank.selectedShell = s.selectedShell;
+    tank.reloadTimer = s.reloadTimer;
+    tank.lastReloadDuration = s.lastReloadDuration;
+    tank.repairCooldown = s.repairCooldown;
+    tank.trackRepairTimer = s.trackRepairTimer;
+    tank.fireTimer = s.fireTimer;
+    tank.spawnProtectTimer = s.spawnProtectTimer;
+    tank.alive = s.alive;
+    tank.team = s.team;
+    tank.callsign = s.callsign;
+    tank.modules = { ...s.modules };
+    (['front', 'left', 'right', 'rear'] as ArmorZone[]).forEach((z) => {
+      tank.armor[z].integrity = s.armorIntegrity[z] ?? tank.armor[z].integrity;
+      tank.turretArmor[z].integrity =
+        s.turretArmorIntegrity[z] ?? tank.turretArmor[z].integrity;
     });
-    peer.recoilOffset = 8;
-    sound.playCannon(false);
+    tank.armor.front.eraCharges = s.hullFrontEra;
+    tank.turretArmor.front.eraCharges = s.turretFrontEra;
   }
 
-  public applyRemoteHit(payload: NetHitPayload): void {
+  public applyServerSnapshot(snapshot: WorldSnapshot): void {
     if (this.mode !== 'multiplayer') return;
-    const target = this.player;
-    const plate = target.armor[payload.zone];
-    const r = payload.result;
 
-    if (r.eraTriggered && plate.eraCharges > 0) {
-      plate.eraCharges = Math.max(0, plate.eraCharges - 1);
-      this.spawnSparks(payload.hitPoint, '#ffffff', 16);
+    const rawOffset = snapshot.serverTime - Date.now();
+    if (!this.hasTimeOffset) {
+      this.serverTimeOffsetMs = rawOffset;
+      this.hasTimeOffset = true;
+    } else {
+      this.serverTimeOffsetMs = lerp(this.serverTimeOffsetMs, rawOffset, 0.12);
+    }
+
+    this.snapshotBuffer.push(snapshot);
+    if (this.snapshotBuffer.length > 24) {
+      this.snapshotBuffer.shift();
+    }
+
+    this.wrecks = snapshot.wrecks;
+    this.controlZone = snapshot.controlZone;
+    this.scoreboard = snapshot.scoreboard;
+    this.matchTimeLeftSec = snapshot.matchTimeLeftSec;
+    this.teamScores = snapshot.teamScores;
+
+    // Sync authoritative projectiles while keeping smooth visual prevPos
+    const prevMap = new Map(this.projectiles.map((pr) => [pr.id, pr]));
+    this.projectiles = snapshot.projectiles.map((sp) => {
+      const old = prevMap.get(sp.id);
+      const baseShell = createScaledShell(SHELLS[sp.shellType], 0, 1, sp.caliberMm);
+      return {
+        id: sp.id,
+        ownerId: sp.ownerId,
+        isPlayer: sp.ownerId === this.localPlayerId,
+        shell: { ...baseShell, color: sp.color },
+        pos: { x: sp.x, y: sp.y },
+        prevPos: old ? { ...old.pos } : { x: sp.x - sp.vx * 0.016, y: sp.y - sp.vy * 0.016 },
+        vel: { x: sp.vx, y: sp.vy },
+        distanceTraveledUnits: 0,
+        remainingLifeSec: 1,
+        isRicochet: sp.isRicochet,
+        bounceCount: sp.isRicochet ? 1 : 0,
+        preferTurret: true,
+      };
+    });
+
+    // Reconcile local player
+    const localSnap = snapshot.tanks.find((t) => t.id === this.localPlayerId);
+    if (localSnap) {
+      this.respawnTimer = localSnap.respawnTimer;
+      this.repairCooldown = localSnap.repairCooldown;
+
+      if (this.player.blueprintId !== localSnap.blueprintId) {
+        this.player = createTank(
+          localSnap.blueprintId,
+          { x: localSnap.x, y: localSnap.y },
+          localSnap.hullAngle,
+          true,
+          localSnap.id
+        );
+        applyCustomRulesToTank(this.player, this.customRules);
+      }
+
+      this.syncTankFromSnapshot(this.player, localSnap);
+
+      // Replay unacknowledged inputs on top of server state
+      this.pendingInputs = this.pendingInputs.filter((inp) => inp.seq > localSnap.lastProcessedSeq);
+      if (this.player.alive) {
+        for (const inp of this.pendingInputs) {
+          stepTankInput(
+            this.player,
+            inp,
+            MP_FIXED_DT,
+            this.worldWidth,
+            this.worldHeight,
+            this.obstacles,
+            this.wrecks,
+            false
+          );
+        }
+      } else {
+        this.pendingInputs = [];
+      }
+    }
+
+    // Create/sync remote tank entities
+    const existingEnemies = new Map(this.enemies.map((e) => [e.id, e]));
+    const nextEnemies: TankEntity[] = [];
+    for (const s of snapshot.tanks) {
+      if (s.id === this.localPlayerId) continue;
+      let enemy = existingEnemies.get(s.id);
+      if (!enemy || enemy.blueprintId !== s.blueprintId) {
+        enemy = createTank(s.blueprintId, { x: s.x, y: s.y }, s.hullAngle, false, s.id);
+        applyCustomRulesToTank(enemy, this.customRules);
+        this.syncTankFromSnapshot(enemy, s);
+      } else {
+        // Keep current interpolated pos/angles; update discrete fields from latest snapshot
+        const prevPos = { ...enemy.pos };
+        const prevHull = enemy.hullAngle;
+        const prevTurret = enemy.turretAngle;
+        const wasAlive = enemy.alive;
+        this.syncTankFromSnapshot(enemy, s);
+        if (wasAlive && s.alive) {
+          enemy.pos = prevPos;
+          enemy.hullAngle = prevHull;
+          enemy.turretAngle = prevTurret;
+        }
+      }
+      nextEnemies.push(enemy);
+    }
+    this.enemies = nextEnemies;
+  }
+
+  private interpolateRemoteTanks(): void {
+    if (this.snapshotBuffer.length === 0) return;
+    const renderTime = Date.now() + this.serverTimeOffsetMs - MP_INTERP_DELAY_MS;
+
+    let s0 = this.snapshotBuffer[0];
+    let s1 = this.snapshotBuffer[this.snapshotBuffer.length - 1];
+
+    if (renderTime <= s0.serverTime) {
+      s1 = s0;
+    } else if (renderTime >= s1.serverTime) {
+      s0 = s1;
+    } else {
+      for (let i = 0; i < this.snapshotBuffer.length - 1; i++) {
+        const a = this.snapshotBuffer[i];
+        const b = this.snapshotBuffer[i + 1];
+        if (renderTime >= a.serverTime && renderTime <= b.serverTime) {
+          s0 = a;
+          s1 = b;
+          break;
+        }
+      }
+    }
+
+    const span = Math.max(1, s1.serverTime - s0.serverTime);
+    const t = s0 === s1 ? 1 : Math.max(0, Math.min(1, (renderTime - s0.serverTime) / span));
+
+    const map0 = new Map(s0.tanks.map((tk) => [tk.id, tk]));
+    const map1 = new Map(s1.tanks.map((tk) => [tk.id, tk]));
+
+    for (const enemy of this.enemies) {
+      const a = map0.get(enemy.id);
+      const b = map1.get(enemy.id);
+      if (a && b && a.alive && b.alive) {
+        // Guard against respawn teleport jump
+        if (len(sub({ x: b.x, y: b.y }, { x: a.x, y: a.y })) > 180) {
+          enemy.pos.x = b.x;
+          enemy.pos.y = b.y;
+          enemy.hullAngle = b.hullAngle;
+          enemy.turretAngle = b.turretAngle;
+        } else {
+          enemy.pos.x = lerp(a.x, b.x, t);
+          enemy.pos.y = lerp(a.y, b.y, t);
+          enemy.hullAngle = lerpAngleRad(a.hullAngle, b.hullAngle, t);
+          enemy.turretAngle = lerpAngleRad(a.turretAngle, b.turretAngle, t);
+        }
+      } else if (b) {
+        enemy.pos.x = b.x;
+        enemy.pos.y = b.y;
+        enemy.hullAngle = b.hullAngle;
+        enemy.turretAngle = b.turretAngle;
+      }
+    }
+  }
+
+  public handleServerFireEvent(ev: ServerFireEvent): void {
+    if (this.mode !== 'multiplayer') return;
+    const isLocal = ev.tankId === this.localPlayerId;
+    const tank = isLocal ? this.player : this.enemies.find((e) => e.id === ev.tankId);
+    if (tank) {
+      tank.recoilOffset = 8;
+    }
+    if (isLocal) {
+      this.effects.addShake(3.5);
+    }
+    this.effects.spawnMuzzleFlash(ev.origin, ev.angle);
+    sound.playCannon(isLocal);
+  }
+
+  public handleServerHitEvent(ev: ServerHitEvent): void {
+    if (this.mode !== 'multiplayer') return;
+    const isPlayerShot = ev.shooterId === this.localPlayerId;
+    const isTargetPlayer = ev.targetId === this.localPlayerId;
+    const targetTank = isTargetPlayer
+      ? this.player
+      : this.enemies.find((e) => e.id === ev.targetId);
+
+    if (ev.report.result.eraTriggered) {
+      this.effects.spawnSparks(ev.hitPoint, '#ffffff', 16);
       sound.playEraPop();
     }
-    if (r.hpDamage > 0) {
-      target.hp = Math.max(0, target.hp - r.hpDamage);
-      target.hitFlashTimer = 0.14;
-    }
-    if (r.moduleDamaged && r.moduleDamageAmount > 0) {
-      target.modules[r.moduleDamaged] = Math.max(0, target.modules[r.moduleDamaged] - r.moduleDamageAmount);
+    if (targetTank && ev.report.result.hpDamage > 0) {
+      targetTank.hitFlashTimer = 0.14;
     }
 
-    const labelPos = { x: payload.hitPoint.x, y: payload.hitPoint.y - 16 };
-    if (r.outcome === 'RICOCHET') {
-      sound.playRicochet();
-      this.spawnSparks(payload.hitPoint, '#38bdf8', 18);
-      this.spawnText(labelPos, `РИКОШЕТ ${r.totalImpactAngleDeg}°`, '#38bdf8');
-    } else if (r.outcome === 'ERA_BLOCKED') {
-      this.spawnSparks(payload.hitPoint, '#e2e8f0', 20);
-      this.spawnText(labelPos, 'ДЗ ПОГАСИЛА!', '#e2e8f0');
-    } else if (r.outcome === 'NON_PENETRATION') {
-      sound.playNonPen();
-      this.spawnSparks(payload.hitPoint, '#fbbf24', 11);
-      this.spawnText(labelPos, 'НЕПРОБИТИЕ', '#fbbf24');
-    } else if (r.outcome === 'HE_SPLASH') {
-      sound.playPenetration();
-      this.spawnExplosion(payload.hitPoint, '#fb923c', 18);
-      this.spawnText(labelPos, `ОСКОЛКИ -${r.hpDamage}`, '#fb923c');
-      this.screenShake = Math.max(this.screenShake, 4);
-    } else {
-      sound.playPenetration();
-      this.spawnExplosion(payload.hitPoint, '#ef4444', 20);
-      this.spawnText(labelPos, `ПРОБИТИЕ -${r.hpDamage}`, '#f87171');
-      this.screenShake = Math.max(this.screenShake, 6);
+    this.applyImpactFeedback(ev.report.result, ev.hitPoint, isPlayerShot, isTargetPlayer);
+
+    if (ev.criticalText && targetTank) {
+      if (ev.criticalText === 'ДЕТОНАЦИЯ БК!') {
+        sound.playAmmoRackExplosion();
+        this.effects.spawnExplosion(targetTank.pos, '#ef4444', 44);
+        this.effects.addShake(11);
+      }
+      this.effects.spawnText(
+        { x: targetTank.pos.x, y: targetTank.pos.y - 44 },
+        ev.criticalText,
+        ev.criticalText === 'ДЕТОНАЦИЯ БК!' ? '#ef4444' : '#facc15'
+      );
     }
 
-    if (target.hp <= 0 && target.alive) {
-      target.alive = false;
+    const report: HitReport = {
+      ...ev.report,
+      isPlayerShot,
+    };
+    this.recordHitReport(report, isTargetPlayer);
+  }
+
+  public handleServerSplashWave(pos: Vec2, radius: number): void {
+    if (this.mode !== 'multiplayer') return;
+    this.effects.spawnShockwave(pos, radius, '#fb923c');
+    this.effects.spawnExplosion(pos, '#fb923c', 14);
+    sound.playPenetration();
+  }
+
+  public handleServerKillEvent(item: KillFeedItem): void {
+    if (this.mode !== 'multiplayer') return;
+    this.killFeed.unshift(item);
+    if (this.killFeed.length > 6) this.killFeed.length = 6;
+
+    const victim =
+      item.victimId === this.localPlayerId
+        ? this.player
+        : this.enemies.find((e) => e.id === item.victimId);
+    if (victim) {
       sound.playExplosion();
-      this.spawnExplosion(target.pos, '#f97316', 38);
-      this.gameOver = true;
-      this.callbacks.onMpMatchEnd?.(false);
+      this.effects.spawnExplosion(victim.pos, '#f97316', 38);
+      this.effects.addShake(item.victimId === this.localPlayerId ? 10 : 5);
     }
     this.callbacks.onStateChange();
   }
 
   public startCombat(): void {
     this.mode = 'combat';
+    this.worldWidth = WORLD_WIDTH;
+    this.worldHeight = WORLD_HEIGHT;
     this.obstacles = COMBAT_OBSTACLES;
+    this.wrecks = [];
     this.wave = 1;
     this.kills = 0;
     this.gameOver = false;
     this.paused = false;
     this.repairCooldown = 0;
     this.projectiles = [];
-    this.particles = [];
-    this.floatingTexts = [];
+    this.effects.clear();
     this.player = createTank('player_mbt', { x: 210, y: WORLD_HEIGHT / 2 }, 0, true);
     this.spawnWave(1);
     this.callbacks.onStateChange();
@@ -271,14 +558,17 @@ export class GameEngine {
 
   public startSandbox(): void {
     this.mode = 'sandbox';
+    this.worldWidth = WORLD_WIDTH;
+    this.worldHeight = WORLD_HEIGHT;
     this.obstacles = SANDBOX_OBSTACLES;
+    this.wrecks = [];
     this.gameOver = false;
     this.paused = false;
     this.repairCooldown = 0;
     this.projectiles = [];
-    this.particles = [];
-    this.floatingTexts = [];
+    this.effects.clear();
     this.player = createTank('player_mbt', { x: 300, y: WORLD_HEIGHT / 2 }, 0, true);
+    applyCustomRulesToTank(this.player, this.customRules);
     this.spawnSandboxTarget();
     this.callbacks.onStateChange();
   }
@@ -292,6 +582,7 @@ export class GameEngine {
       false
     );
     target.turretAngle = target.hullAngle;
+    applyCustomRulesToTank(target, this.customRules);
     this.enemies = [target];
     this.projectiles = [];
   }
@@ -299,6 +590,31 @@ export class GameEngine {
   public setSandboxTargetType(id: TankBlueprintId): void {
     this.sandboxTargetType = id;
     if (this.mode === 'sandbox') {
+      this.spawnSandboxTarget();
+      this.callbacks.onStateChange();
+    }
+  }
+
+  public setSandboxPlayerType(id: TankBlueprintId): void {
+    if (this.mode !== 'sandbox') return;
+    const pos = { ...this.player.pos };
+    const angle = this.player.hullAngle;
+    const shell = this.player.selectedShell;
+    this.player = createTank(id, pos, angle, true);
+    this.player.selectedShell = shell;
+    applyCustomRulesToTank(this.player, this.customRules);
+    this.callbacks.onStateChange();
+  }
+
+  public setSandboxCustomRules(rules: CustomRulesConfig | null): void {
+    this.customRules = rules;
+    if (this.mode === 'sandbox') {
+      const pPos = { ...this.player.pos };
+      const pAng = this.player.hullAngle;
+      const pShell = this.player.selectedShell;
+      this.player = createTank(this.player.blueprintId, pPos, pAng, true);
+      this.player.selectedShell = pShell;
+      applyCustomRulesToTank(this.player, this.customRules);
       this.spawnSandboxTarget();
       this.callbacks.onStateChange();
     }
@@ -324,50 +640,60 @@ export class GameEngine {
     return this.sandboxTargetFire;
   }
 
+  public toggleXray(): boolean {
+    this.xrayEnabled = !this.xrayEnabled;
+    return this.xrayEnabled;
+  }
+
+  public toggleHeatmap(): boolean {
+    this.heatmapEnabled = !this.heatmapEnabled;
+    return this.heatmapEnabled;
+  }
+
+  public setCustomRules(rules: CustomRulesConfig | null): void {
+    this.customRules = rules;
+    if (this.mode === 'sandbox') {
+      const pPos = { ...this.player.pos };
+      const pAng = this.player.hullAngle;
+      const pShell = this.player.selectedShell;
+      const tPos = this.enemies[0] ? { ...this.enemies[0].pos } : { x: 960, y: 450 };
+      const tAng = this.enemies[0] ? this.enemies[0].hullAngle : Math.PI;
+      this.player = createTank(this.player.blueprintId, pPos, pAng, true);
+      this.player.selectedShell = pShell;
+      applyCustomRulesToTank(this.player, rules);
+      this.spawnSandboxTarget();
+      if (this.enemies[0]) {
+        this.enemies[0].pos = tPos;
+        this.enemies[0].hullAngle = tAng;
+        this.enemies[0].turretAngle = tAng;
+      }
+      this.callbacks.onStateChange();
+    }
+  }
+
   public resetSandboxTarget(): void {
     if (this.mode === 'sandbox') {
       this.spawnSandboxTarget();
       this.player.hp = this.player.maxHp;
       this.player.armor.front.eraCharges = this.player.armor.front.maxEraCharges;
+      this.player.turretArmor.front.eraCharges = this.player.turretArmor.front.maxEraCharges;
       this.player.modules = { ammoRack: 100, engine: 100, gun: 100, tracks: 100 };
-      this.spawnText(this.enemies[0].pos, 'ЦЕЛЬ СБРОШЕНА', '#93c5fd');
+      this.player.fireTimer = 0;
+      this.player.trackRepairTimer = 0;
+      if (this.enemies[0]) {
+        this.effects.spawnText(this.enemies[0].pos, 'ЦЕЛЬ СБРОШЕНА', '#93c5fd');
+      }
       this.callbacks.onStateChange();
     }
   }
 
   public spawnWave(waveNum: number): void {
-    this.enemies = [];
-    const roster: TankBlueprintId[] = [];
-    if (waveNum === 1) {
-      roster.push('enemy_light', 'enemy_medium');
-    } else if (waveNum === 2) {
-      roster.push('enemy_light', 'enemy_medium', 'enemy_medium');
-    } else if (waveNum === 3) {
-      roster.push('enemy_medium', 'enemy_heavy', 'enemy_light');
-    } else {
-      roster.push('enemy_heavy', 'enemy_td', 'enemy_medium');
-      if (waveNum >= 5) roster.push('enemy_light');
-    }
-
-    const spawns: Vec2[] = [
-      { x: WORLD_WIDTH - 190, y: 170 },
-      { x: WORLD_WIDTH - 180, y: WORLD_HEIGHT / 2 },
-      { x: WORLD_WIDTH - 190, y: WORLD_HEIGHT - 170 },
-      { x: WORLD_WIDTH - 340, y: 150 },
-    ];
-
-    roster.forEach((bp, i) => {
-      const sp = spawns[i % spawns.length];
-      const jitter = { x: sp.x + (Math.random() - 0.5) * 40, y: sp.y + (Math.random() - 0.5) * 40 };
-      const enemy = createTank(bp, jitter, Math.PI, false);
-      this.enemies.push(enemy);
-    });
-
-    this.spawnText(
-      { x: WORLD_WIDTH / 2, y: 130 },
+    this.enemies = spawnPveWave(waveNum);
+    this.effects.spawnText(
+      { x: this.worldWidth / 2, y: 130 },
       `ВОЛНА ${waveNum}`,
       '#fbbf24',
-      `Противников: ${roster.length}`
+      `Противников: ${this.enemies.length}`
     );
   }
 
@@ -400,9 +726,12 @@ export class GameEngine {
           p.hp = Math.min(p.maxHp, p.hp + 400);
           p.armor.front.maxEraCharges = Math.min(4, p.armor.front.maxEraCharges + 1);
           p.armor.front.eraCharges = p.armor.front.maxEraCharges;
+          p.turretArmor.front.eraCharges = p.turretArmor.front.maxEraCharges;
           p.armor.left.nominalMm += 15;
           p.armor.right.nominalMm += 15;
           p.modules = { ammoRack: 100, engine: 100, gun: 100, tracks: 100 };
+          p.fireTimer = 0;
+          p.trackRepairTimer = 0;
         },
       },
     ];
@@ -425,6 +754,14 @@ export class GameEngine {
       if (code === 'Digit4') this.selectShell('HE');
       if (code === 'Space') this.useRepairKit();
       if (code === 'KeyR' && this.mode === 'sandbox') this.resetSandboxTarget();
+      if (code === 'KeyX') {
+        this.toggleXray();
+        this.callbacks.onStateChange();
+      }
+      if (code === 'KeyH') {
+        this.toggleHeatmap();
+        this.callbacks.onStateChange();
+      }
     } else {
       this.keys.delete(code);
     }
@@ -445,104 +782,220 @@ export class GameEngine {
   }
 
   public selectShell(type: ShellType): void {
-    this.player.selectedShell = type;
+    const p = this.player;
+    if (p.selectedShell === type) return;
+
+    if (this.mode === 'multiplayer') {
+      this.pendingShellSwitch = type;
+      applyShellSelection(p, type, false);
+      this.callbacks.onStateChange();
+      return;
+    }
+
+    applyShellSelection(p, type, this.mode === 'sandbox');
     this.callbacks.onStateChange();
   }
 
   public useRepairKit(): void {
     if (this.repairCooldown > 0 || !this.player.alive) return;
-    this.repairCooldown = this.repairMaxCooldown;
-    this.player.hp = Math.min(this.player.maxHp, this.player.hp + 200);
-    this.player.modules = { ammoRack: 100, engine: 100, gun: 100, tracks: 100 };
-    this.spawnText(this.player.pos, 'РЕМОНТ +200', '#34d399');
-    this.callbacks.onStateChange();
+    if (this.mode === 'multiplayer') {
+      this.pendingRepair = true;
+      this.player.repairCooldown = this.repairCooldown;
+      if (applyRepairKit(this.player, this.repairMaxCooldown)) {
+        this.repairCooldown = this.repairMaxCooldown;
+        this.effects.spawnText(this.player.pos, 'РЕМОНТ +200', '#34d399');
+      }
+      this.callbacks.onStateChange();
+      return;
+    }
+
+    this.player.repairCooldown = this.repairCooldown;
+    if (applyRepairKit(this.player, this.repairMaxCooldown)) {
+      this.repairCooldown = this.repairMaxCooldown;
+      this.effects.spawnText(this.player.pos, 'РЕМОНТ +200', '#34d399');
+      this.callbacks.onStateChange();
+    }
+  }
+
+  public selectHitReport(reportId: string): void {
+    const found = this.hitHistory.find((r) => r.id === reportId);
+    if (found) {
+      this.lastReport = found;
+      this.callbacks.onHitReport(found);
+    }
   }
 
   public update(dtRaw: number): void {
     const dt = Math.min(dtRaw, 0.05);
-    this.screenShake = Math.max(0, this.screenShake - dt * 18);
-
-    this.updateParticles(dt);
-    this.updateFloatingTexts(dt);
+    this.effects.update(dt);
+    if (this.lastSpallViz) {
+      this.lastSpallViz.ttl = Math.max(0, this.lastSpallViz.ttl - dt);
+      if (this.lastSpallViz.ttl <= 0 && !this.xrayEnabled) {
+        this.lastSpallViz = null;
+      }
+    }
 
     if (this.paused || this.gameOver) return;
+
+    if (this.mode === 'multiplayer') {
+      this.updateMultiplayer(dt);
+      return;
+    }
 
     if (this.repairCooldown > 0) {
       this.repairCooldown = Math.max(0, this.repairCooldown - dt);
     }
 
-    this.updatePlayer(dt);
+    this.updateLocalPlayer(dt);
     this.updateEnemies(dt);
     this.updateProjectiles(dt);
     this.updateAimRay();
-
-    if (this.mode === 'multiplayer' && this.callbacks.onMpState) {
-      this.netSyncTimer -= dt;
-      if (this.netSyncTimer <= 0) {
-        this.netSyncTimer = 0.05; // 20 Hz
-        const p = this.player;
-        this.callbacks.onMpState({
-          x: p.pos.x,
-          y: p.pos.y,
-          hullAngle: p.hullAngle,
-          turretAngle: p.turretAngle,
-          hp: p.hp,
-          maxHp: p.maxHp,
-          selectedShell: p.selectedShell,
-          blueprintId: p.blueprintId,
-          eraFront: p.armor.front.eraCharges,
-          maxEraFront: p.armor.front.maxEraCharges,
-          alive: p.alive,
-        });
-      }
-    }
   }
 
-  private getTankReloadMultiplier(tank: TankEntity): number {
-    let mult = 1;
-    if (tank.modules.ammoRack < 50) mult *= 1.35;
-    if (tank.modules.gun < 50) mult *= 1.25;
-    return mult;
-  }
-
-  private getTankSpeedMultiplier(tank: TankEntity): number {
-    let mult = 1;
-    if (tank.modules.engine < 50) mult *= 0.6;
-    if (tank.modules.tracks < 50) mult *= 0.55;
-    return mult;
-  }
-
-  private updatePlayer(dt: number): void {
-    const p = this.player;
-    if (!p.alive) return;
-
-    p.hitFlashTimer = Math.max(0, p.hitFlashTimer - dt);
-    p.recoilOffset = Math.max(0, p.recoilOffset - dt * 28);
-    if (p.reloadTimer > 0) {
-      p.reloadTimer = Math.max(0, p.reloadTimer - dt);
-    }
-
-    const speedMult = this.getTankSpeedMultiplier(p);
+  private readPlayerDriveAxes(): { turn: number; throttle: number; desiredTurret: number } {
     let turn = 0;
     let throttle = 0;
     if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) turn -= 1;
     if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) turn += 1;
     if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) throttle += 1;
     if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) throttle -= 0.72;
+    const desiredTurret = Math.atan2(
+      this.mouseWorld.y - this.player.pos.y,
+      this.mouseWorld.x - this.player.pos.x
+    );
+    return { turn, throttle, desiredTurret };
+  }
 
-    p.hullAngle = clampAngleRad(p.hullAngle + turn * p.turnSpeed * speedMult * dt);
-    if (throttle !== 0) {
-      const forward = { x: Math.cos(p.hullAngle), y: Math.sin(p.hullAngle) };
-      p.pos = add(p.pos, scale(forward, throttle * p.moveSpeed * speedMult * dt));
-      this.constrainTank(p);
+  private updateMultiplayer(dt: number): void {
+    // Visual fire particles & flash decay
+    for (const tank of [this.player, ...this.enemies]) {
+      tank.hitFlashTimer = Math.max(0, tank.hitFlashTimer - dt);
+      tank.recoilOffset = Math.max(0, tank.recoilOffset - dt * 28);
+      if (tank.alive && tank.fireTimer > 0) {
+        const prevT = this.fireParticleTimers.get(tank.id) ?? 0;
+        const nextT = prevT - dt;
+        if (nextT <= 0) {
+          this.effects.spawnFireEmber(tank.pos);
+          this.fireParticleTimers.set(tank.id, 0.08);
+        } else {
+          this.fireParticleTimers.set(tank.id, nextT);
+        }
+      }
     }
 
-    // Turret tracks mouse
-    const desiredTurret = Math.atan2(this.mouseWorld.y - p.pos.y, this.mouseWorld.x - p.pos.x);
-    const diff = clampAngleRad(desiredTurret - p.turretAngle);
+    // Smooth visual dead-reckoning for server projectiles between snapshots
+    for (const pr of this.projectiles) {
+      pr.prevPos = { ...pr.pos };
+      pr.pos = add(pr.pos, scale(pr.vel, dt));
+    }
+
+    this.interpolateRemoteTanks();
+    this.updateAimRay();
+
+    // Fixed 30Hz input + client-side prediction
+    this.mpStepAccum += dt;
+    while (this.mpStepAccum >= MP_FIXED_DT) {
+      this.mpStepAccum -= MP_FIXED_DT;
+
+      if (this.player.alive) {
+        const { turn, throttle, desiredTurret } = this.readPlayerDriveAxes();
+        const preferTurret = this.aimRay?.preview?.component !== 'hull';
+
+        const input: PlayerInput = {
+          seq: ++this.inputSeq,
+          throttle,
+          turn,
+          turretAngle: desiredTurret,
+          fire: this.mouseDown && this.player.reloadTimer <= 0,
+          selectShell: this.pendingShellSwitch,
+          repair: this.pendingRepair,
+          preferTurret,
+        };
+        this.pendingShellSwitch = null;
+        this.pendingRepair = false;
+
+        this.callbacks.onMpInput?.(input);
+        this.pendingInputs.push(input);
+        if (this.pendingInputs.length > 90) {
+          this.pendingInputs.shift();
+        }
+
+        stepTankInput(
+          this.player,
+          input,
+          MP_FIXED_DT,
+          this.worldWidth,
+          this.worldHeight,
+          this.obstacles,
+          this.wrecks,
+          false
+        );
+        stepTankStatusTimers(this.player, MP_FIXED_DT, false);
+        if (this.player.reloadTimer > 0) {
+          this.player.reloadTimer = Math.max(0, this.player.reloadTimer - MP_FIXED_DT);
+        }
+      } else {
+        this.pendingShellSwitch = null;
+        this.pendingRepair = false;
+      }
+    }
+  }
+
+  public getTankReloadMultiplier(tank: TankEntity): number {
+    return getTankReloadMultiplier(tank);
+  }
+
+  private runTankTimersWithFeedback(tank: TankEntity, dt: number): void {
+    const { trackRecovered, diedFromFire } = stepTankStatusTimers(tank, dt, true);
+    if (trackRecovered) {
+      this.effects.spawnText(tank.pos, 'ГУСЕНИЦЫ ВОССТ.', '#34d399');
+    }
+    if (tank.fireTimer > 0 && tank.alive) {
+      const prevTimer = this.fireParticleTimers.get(tank.id) ?? 0;
+      const nextTimer = prevTimer - dt;
+      if (nextTimer <= 0) {
+        this.effects.spawnFireEmber(tank.pos);
+        this.fireParticleTimers.set(tank.id, 0.08);
+      } else {
+        this.fireParticleTimers.set(tank.id, nextTimer);
+      }
+    }
+    if (diedFromFire && tank.alive) {
+      this.handleTankDestroyed(tank);
+    }
+  }
+
+  private updateLocalPlayer(dt: number): void {
+    const p = this.player;
+    if (!p.alive) return;
+
+    this.runTankTimersWithFeedback(p, dt);
+    if (!p.alive) return;
+
+    const { turn, throttle, desiredTurret } = this.readPlayerDriveAxes();
+    const speedMult = getTankSpeedMultiplier(p);
+
+    if (speedMult > 0) {
+      p.hullAngle = clampAngleRad(p.hullAngle + turn * p.turnSpeed * speedMult * dt);
+      if (throttle !== 0) {
+        const forward = { x: Math.cos(p.hullAngle), y: Math.sin(p.hullAngle) };
+        p.pos = add(p.pos, scale(forward, throttle * p.moveSpeed * speedMult * dt));
+        constrainTankToWorld(p, this.worldWidth, this.worldHeight, this.obstacles, this.wrecks);
+      }
+    }
+
+    const clampedDesired = clampTurretToLimit(p.hullAngle, desiredTurret, p.turretTraverseLimitRad);
+    const diff = clampAngleRad(clampedDesired - p.turretAngle);
     const maxStep = p.turretSpeed * dt;
-    if (Math.abs(diff) <= maxStep) p.turretAngle = desiredTurret;
-    else p.turretAngle = clampAngleRad(p.turretAngle + Math.sign(diff) * maxStep);
+    if (Math.abs(diff) <= maxStep) {
+      p.turretAngle = clampedDesired;
+    } else {
+      p.turretAngle = clampTurretToLimit(
+        p.hullAngle,
+        p.turretAngle + Math.sign(diff) * maxStep,
+        p.turretTraverseLimitRad
+      );
+    }
 
     // Sandbox Q/E rotates target
     if (this.mode === 'sandbox' && this.enemies[0]) {
@@ -566,111 +1019,54 @@ export class GameEngine {
   private updateEnemies(dt: number): void {
     for (const e of this.enemies) {
       if (!e.alive) continue;
-      e.hitFlashTimer = Math.max(0, e.hitFlashTimer - dt);
-      e.recoilOffset = Math.max(0, e.recoilOffset - dt * 28);
-      if (e.reloadTimer > 0) e.reloadTimer = Math.max(0, e.reloadTimer - dt);
+      this.runTankTimersWithFeedback(e, dt);
+      if (!e.alive) continue;
 
       if (this.mode === 'sandbox') {
         if (this.sandboxTargetFire && this.player.alive) {
-          this.aimAndMaybeFire(e, dt);
+          aimAndMaybeFireAi(e, this.player, this.obstacles, dt, (t) => this.fireTank(t));
         }
-        continue;
-      }
-
-      if (this.mode === 'multiplayer') {
-        // Remote opponent is driven strictly by network state messages
         continue;
       }
 
       if (!this.player.alive) continue;
 
-      const toPlayer = sub(this.player.pos, e.pos);
-      const dist = len(toPlayer);
-      const angleToPlayer = Math.atan2(toPlayer.y, toPlayer.x);
-
-      // Desired hull angle: angle armor ~22° when close/medium to bounce shots!
-      const preferredAngleOffset = dist < 440 ? e.aiStrafeDir * 0.36 : 0;
-      const desiredHull = clampAngleRad(angleToPlayer + preferredAngleOffset);
-      const hullDiff = clampAngleRad(desiredHull - e.hullAngle);
-      const speedMult = this.getTankSpeedMultiplier(e);
-      const turnStep = e.turnSpeed * speedMult * dt;
-      if (Math.abs(hullDiff) <= turnStep) e.hullAngle = desiredHull;
-      else e.hullAngle = clampAngleRad(e.hullAngle + Math.sign(hullDiff) * turnStep);
-
-      e.aiStateTimer -= dt;
-      if (e.aiStateTimer <= 0) {
-        e.aiStateTimer = 2.0 + Math.random() * 2.5;
-        e.aiStrafeDir = Math.random() < 0.5 ? -1 : 1;
-      }
-
-      // Move toward optimal combat range (260..420 units)
-      const fwd = { x: Math.cos(e.hullAngle), y: Math.sin(e.hullAngle) };
-      if (dist > 390) {
-        e.pos = add(e.pos, scale(fwd, e.moveSpeed * speedMult * dt));
-      } else if (dist < 220) {
-        e.pos = add(e.pos, scale(fwd, -e.moveSpeed * 0.6 * speedMult * dt));
-      }
-      this.constrainTank(e);
-
-      this.aimAndMaybeFire(e, dt);
+      updateAiCombatTank(
+        e,
+        this.player,
+        this.obstacles,
+        dt,
+        (t) => constrainTankToWorld(t, this.worldWidth, this.worldHeight, this.obstacles, this.wrecks),
+        (t) => this.fireTank(t)
+      );
     }
 
-    // Separate overlapping tanks softly
     const all = [this.player, ...this.enemies].filter((t) => t.alive);
-    for (let i = 0; i < all.length; i++) {
-      for (let j = i + 1; j < all.length; j++) {
-        const a = all[i];
-        const b = all[j];
-        const minDist = Math.max(a.halfW, a.halfH) + Math.max(b.halfW, b.halfH) - 4;
-        const delta = sub(b.pos, a.pos);
-        const d = len(delta);
-        if (d > 0.01 && d < minDist) {
-          const push = scale(normalize(delta), (minDist - d) * 0.5);
-          a.pos = sub(a.pos, push);
-          b.pos = add(b.pos, push);
-          this.constrainTank(a);
-          this.constrainTank(b);
-        }
-      }
-    }
-  }
-
-  private aimAndMaybeFire(e: TankEntity, dt: number): void {
-    const angleToPlayer = Math.atan2(this.player.pos.y - e.pos.y, this.player.pos.x - e.pos.x);
-    const diff = clampAngleRad(angleToPlayer - e.turretAngle);
-    const maxStep = e.turretSpeed * dt;
-    if (Math.abs(diff) <= maxStep) e.turretAngle = angleToPlayer;
-    else e.turretAngle = clampAngleRad(e.turretAngle + Math.sign(diff) * maxStep);
-
-    if (Math.abs(diff) < 0.09 && e.reloadTimer <= 0 && this.hasLineOfSight(e.pos, this.player.pos)) {
-      this.fireTank(e);
-    }
-  }
-
-  private hasLineOfSight(a: Vec2, b: Vec2): boolean {
-    for (const obs of this.obstacles) {
-      if (intersectSegmentRect(a, b, obs)) return false;
-    }
-    return true;
-  }
-
-  private constrainTank(t: TankEntity): void {
-    const r = Math.max(t.halfW, t.halfH) * 0.88;
-    t.pos.x = Math.max(r + 8, Math.min(WORLD_WIDTH - r - 8, t.pos.x));
-    t.pos.y = Math.max(r + 8, Math.min(WORLD_HEIGHT - r - 8, t.pos.y));
-    for (const obs of this.obstacles) {
-      t.pos = resolveCircleRect(t.pos, r, obs);
-    }
+    resolveTankOverlaps(all, this.worldWidth, this.worldHeight, this.obstacles, this.wrecks);
   }
 
   private fireTank(tank: TankEntity): void {
-    const shellBase = SHELLS[tank.selectedShell];
-    const shell = createScaledShell(shellBase, tank.penBonusMm, tank.damageScale);
-    const dir = { x: Math.cos(tank.turretAngle), y: Math.sin(tank.turretAngle) };
-    const muzzle = add(tank.pos, scale(dir, tank.barrelLength + 4));
+    const shell = resolveTankShell(
+      tank,
+      tank.selectedShell,
+      this.mode === 'sandbox' ? this.customRules : null
+    );
 
-    // Scale world projectile speed nicely so shots feel crisp and readable
+    let shotAngle = tank.turretAngle;
+    if (tank.modules.gun <= 0) {
+      shotAngle += (Math.random() - 0.5) * 9 * (Math.PI / 180);
+    }
+
+    const dir = { x: Math.cos(shotAngle), y: Math.sin(shotAngle) };
+    const muzzle = add(
+      tank.pos,
+      scale({ x: Math.cos(tank.turretAngle), y: Math.sin(tank.turretAngle) }, tank.barrelLength + 4)
+    );
     const speedUnits = shell.velocityMps * 0.92;
+
+    const preferTurret = tank.isPlayer
+      ? this.aimRay?.preview?.component === 'turret'
+      : Math.random() < 0.45;
 
     this.projectiles.push({
       id: `proj_${this.projSeq++}`,
@@ -684,40 +1080,204 @@ export class GameEngine {
       remainingLifeSec: 2.2,
       isRicochet: false,
       bounceCount: 0,
+      preferTurret,
     });
 
-    tank.reloadTimer = tank.reloadSec * this.getTankReloadMultiplier(tank);
+    const reloadDuration = tank.reloadSec * getTankReloadMultiplier(tank);
+    tank.reloadTimer = reloadDuration;
+    tank.lastReloadDuration = reloadDuration;
     tank.recoilOffset = 8;
-    if (tank.isPlayer) this.screenShake = Math.max(this.screenShake, 3.5);
+    if (tank.isPlayer) this.effects.addShake(3.5);
     sound.playCannon(tank.isPlayer);
+    this.effects.spawnMuzzleFlash(muzzle, tank.turretAngle);
+  }
 
-    if (this.mode === 'multiplayer' && tank.isPlayer && this.callbacks.onMpFire) {
-      this.callbacks.onMpFire({
-        shellType: tank.selectedShell,
-        origin: { ...muzzle },
-        dir: { ...dir },
-        penBonusMm: tank.penBonusMm,
-        damageScale: tank.damageScale,
-      });
+  private degradePlateIntegrity(
+    plate: { integrity: number },
+    outcome: PenetrationResult['outcome']
+  ): void {
+    if (outcome === 'HE_SPLASH') {
+      plate.integrity = Math.max(0.68, plate.integrity - 0.05);
+    } else if (outcome === 'NON_PENETRATION') {
+      plate.integrity = Math.max(0.75, plate.integrity - 0.015);
+    } else if (outcome === 'PENETRATION') {
+      plate.integrity = Math.max(0.7, plate.integrity - 0.03);
     }
+  }
 
-    // Muzzle flash particles
-    for (let i = 0; i < 8; i++) {
-      const spread = (Math.random() - 0.5) * 0.55;
-      const spd = 80 + Math.random() * 190;
-      const vDir = {
-        x: Math.cos(tank.turretAngle + spread),
-        y: Math.sin(tank.turretAngle + spread),
+  private applyImpactFeedback(
+    result: PenetrationResult,
+    hitPoint: Vec2,
+    isPlayerShot: boolean,
+    isTargetPlayer: boolean
+  ): void {
+    const labelPos = { x: hitPoint.x, y: hitPoint.y - 16 };
+    if (result.outcome === 'RICOCHET') {
+      sound.playRicochet();
+      this.effects.spawnSparks(hitPoint, '#38bdf8', 18);
+      this.effects.spawnText(labelPos, `РИКОШЕТ ${result.totalImpactAngleDeg}°`, '#38bdf8');
+    } else if (result.outcome === 'ERA_BLOCKED') {
+      this.effects.spawnSparks(hitPoint, '#e2e8f0', 20);
+      this.effects.spawnText(
+        labelPos,
+        'ДЗ ПОГАСИЛА!',
+        '#e2e8f0',
+        `-${result.rawPenetrationMm - result.rolledPenetrationMm}мм`
+      );
+    } else if (result.outcome === 'NON_PENETRATION') {
+      sound.playNonPen();
+      this.effects.spawnSparks(hitPoint, '#fbbf24', 11);
+      this.effects.spawnText(labelPos, 'НЕПРОБИТИЕ', '#fbbf24', `${result.effectiveArmorMm}мм`);
+    } else if (result.outcome === 'HE_SPLASH') {
+      sound.playPenetration();
+      this.effects.spawnExplosion(hitPoint, '#fb923c', 18);
+      this.effects.spawnText(
+        labelPos,
+        `ОСКОЛКИ -${result.hpDamage}`,
+        '#fb923c',
+        result.moduleDamaged ? MODULE_NAMES_RU[result.moduleDamaged] : undefined
+      );
+      if (isPlayerShot || isTargetPlayer) this.effects.addShake(4);
+    } else {
+      sound.playPenetration();
+      this.effects.spawnExplosion(hitPoint, '#ef4444', 20);
+      const subT =
+        result.overmatchTier === 3
+          ? '3× КАЛИБР!'
+          : result.moduleDamaged
+            ? MODULE_NAMES_RU[result.moduleDamaged]
+            : undefined;
+      this.effects.spawnText(
+        labelPos,
+        `ПРОБИТИЕ -${result.hpDamage}`,
+        isPlayerShot ? '#4ade80' : '#f87171',
+        subT
+      );
+      if (isPlayerShot || isTargetPlayer) this.effects.addShake(6);
+    }
+  }
+
+  private checkModuleCriticalTransitions(
+    tank: TankEntity,
+    prevModules: Record<ModuleType, number>,
+    hitPoint: Vec2
+  ): void {
+    const msgPos = { x: tank.pos.x, y: tank.pos.y - 34 };
+    if (prevModules.tracks > 0 && tank.modules.tracks <= 0) {
+      tank.trackRepairTimer = 4.5;
+      this.effects.spawnText(msgPos, 'ГУСЕНИЦА СБИТА!', '#facc15', 'Обездвижен 4.5с');
+    }
+    if (prevModules.engine > 0 && tank.modules.engine <= 0) {
+      tank.fireTimer = 4.0;
+      this.effects.spawnText({ x: tank.pos.x, y: tank.pos.y - 50 }, 'ПОЖАР ДВИГАТЕЛЯ!', '#fb923c');
+    }
+    if (prevModules.gun > 0 && tank.modules.gun <= 0) {
+      this.effects.spawnText(
+        { x: hitPoint.x, y: hitPoint.y - 32 },
+        'ОРУДИЕ ПОВРЕЖДЕНО!',
+        '#facc15',
+        'Разброс ±4.5°'
+      );
+    }
+    if (prevModules.ammoRack > 0 && tank.modules.ammoRack <= 0 && tank.alive) {
+      const lowHpInstant = tank.hp < tank.maxHp * 0.35;
+      const bonusDmg = Math.round(tank.maxHp * 0.4);
+      tank.hp = lowHpInstant ? 0 : Math.max(0, tank.hp - bonusDmg);
+      sound.playAmmoRackExplosion();
+      this.effects.spawnExplosion(tank.pos, '#ef4444', 44);
+      this.effects.addShake(11);
+      this.effects.spawnText(
+        { x: tank.pos.x, y: tank.pos.y - 58 },
+        'ДЕТОНАЦИЯ БК!',
+        '#ef4444',
+        lowHpInstant ? 'Мгновенный подрыв' : `-${bonusDmg} HP`
+      );
+    }
+  }
+
+  private applyHeSplashAround(
+    epicenter: Vec2,
+    shell: ShellSpec,
+    ownerId: string,
+    isPlayerShot: boolean,
+    excludeTankId: string | null
+  ): void {
+    if (shell.type !== 'HE' || shell.splashRadius <= 0) return;
+
+    this.effects.spawnShockwave(epicenter, shell.splashRadius, '#fb923c');
+
+    const targets = [this.player, ...this.enemies].filter(
+      (t) => t.alive && t.id !== excludeTankId
+    );
+
+    const shooterName = isPlayerShot
+      ? this.player.nameRu
+      : this.enemies.find((e) => e.id === ownerId)?.nameRu ?? 'Противник';
+
+    for (const tank of targets) {
+      const centerDist = len(sub(tank.pos, epicenter));
+      const approxHullRadius = (tank.halfW + tank.halfH) * 0.42;
+      const effectiveDist = Math.max(0, centerDist - approxHullRadius);
+      if (effectiveDist > shell.splashRadius) continue;
+
+      const zone = getZoneFacingPoint(epicenter, tank.pos, tank.hullAngle);
+      const plate = tank.armor[zone];
+      const result = evaluateHeSplash(shell, effectiveDist, plate, Math.random, 'hull', tank.modules);
+      if (result.hpDamage <= 0) continue;
+
+      const prevModules = { ...tank.modules };
+      this.degradePlateIntegrity(plate, 'HE_SPLASH');
+      tank.hp = Math.max(0, tank.hp - result.hpDamage);
+      tank.hitFlashTimer = 0.12;
+      if (result.moduleDamaged && result.moduleDamageAmount > 0) {
+        tank.modules[result.moduleDamaged] = Math.max(
+          0,
+          tank.modules[result.moduleDamaged] - result.moduleDamageAmount
+        );
+      }
+
+      this.effects.spawnText(
+        { x: tank.pos.x, y: tank.pos.y - 20 },
+        `СПЛЕШ -${result.hpDamage}`,
+        '#fb923c',
+        result.moduleDamaged ? MODULE_NAMES_RU[result.moduleDamaged] : undefined
+      );
+
+      this.checkModuleCriticalTransitions(tank, prevModules, tank.pos);
+
+      const report: HitReport = {
+        id: `rep_${this.reportSeq++}`,
+        timestamp: Date.now(),
+        shooterName,
+        targetName: tank.nameRu,
+        isPlayerShot,
+        caliberMm: shell.caliberMm,
+        shellShortRu: shell.shortRu,
+        shellNameRu: shell.nameRu,
+        distanceMeters: Math.round(effectiveDist * METERS_PER_UNIT),
+        result,
       };
-      this.particles.push({
-        pos: { ...muzzle },
-        vel: scale(vDir, spd),
-        life: 0.14 + Math.random() * 0.12,
-        maxLife: 0.26,
-        size: 3 + Math.random() * 4,
-        color: i % 2 === 0 ? '#fde68a' : '#f97316',
-        glow: true,
-      });
+      this.recordHitReport(report, tank.isPlayer);
+
+      if (tank.hp <= 0 && tank.alive) {
+        this.handleTankDestroyed(tank);
+      }
+    }
+  }
+
+  private recordHitReport(report: HitReport, forceInspect = false): void {
+    if (report.result.spallRays && report.result.spallRays.length > 0) {
+      this.lastSpallViz = { rays: report.result.spallRays, ttl: 1.8 };
+    }
+    this.hitHistory.unshift(report);
+    if (this.hitHistory.length > MAX_HIT_HISTORY) {
+      this.hitHistory.length = MAX_HIT_HISTORY;
+    }
+    if (report.isPlayerShot || forceInspect || !this.lastReport) {
+      this.lastReport = report;
+      this.callbacks.onHitReport(report);
+    } else {
+      this.callbacks.onStateChange();
     }
   }
 
@@ -733,163 +1293,148 @@ export class GameEngine {
       if (
         pr.remainingLifeSec <= 0 ||
         pr.pos.x < -20 ||
-        pr.pos.x > WORLD_WIDTH + 20 ||
+        pr.pos.x > this.worldWidth + 20 ||
         pr.pos.y < -20 ||
-        pr.pos.y > WORLD_HEIGHT + 20
+        pr.pos.y > this.worldHeight + 20
       ) {
         continue;
       }
 
-      // Check obstacle hit
-      let obstacleHit: { t: number; hitPoint: Vec2 } | null = null;
+      let solidHit: { t: number; hitPoint: Vec2 } | null = null;
       for (const obs of this.obstacles) {
         const hit = intersectSegmentRect(pr.prevPos, pr.pos, obs);
-        if (hit && (!obstacleHit || hit.t < obstacleHit.t)) {
-          obstacleHit = hit;
-        }
+        if (hit && (!solidHit || hit.t < solidHit.t)) solidHit = hit;
+      }
+      for (const wreck of this.wrecks) {
+        const hit = intersectSegmentOBB(
+          pr.prevPos,
+          pr.pos,
+          wreck.pos,
+          wreck.halfW,
+          wreck.halfH,
+          wreck.hullAngle
+        );
+        if (hit && (!solidHit || hit.t < solidHit.t)) solidHit = hit;
       }
 
-      // Check tank hits
       const candidates = [this.player, ...this.enemies].filter(
         (t) => t.alive && (t.id !== pr.ownerId || pr.bounceCount > 0)
       );
 
       let closestTank: TankEntity | null = null;
-      let closestHit: ReturnType<typeof intersectSegmentOBB> = null;
+      let closestHit: ReturnType<typeof findTankProjectileHit> = null;
       for (const t of candidates) {
-        const h = intersectSegmentOBB(pr.prevPos, pr.pos, t.pos, t.halfW, t.halfH, t.hullAngle);
+        const h = findTankProjectileHit(pr.prevPos, pr.pos, pr.vel, pr.preferTurret, t);
         if (h && (!closestHit || h.t < closestHit.t)) {
           closestHit = h;
           closestTank = t;
         }
       }
 
-      if (obstacleHit && (!closestHit || obstacleHit.t < closestHit.t)) {
-        this.spawnSparks(obstacleHit.hitPoint, '#d1d5db', 7);
+      if (solidHit && (!closestHit || solidHit.t < closestHit.t)) {
+        this.effects.spawnSparks(solidHit.hitPoint, '#d1d5db', 7);
+        if (pr.shell.type === 'HE' && pr.shell.splashRadius > 0) {
+          this.effects.spawnExplosion(solidHit.hitPoint, '#fb923c', 16);
+          sound.playPenetration();
+          this.applyHeSplashAround(solidHit.hitPoint, pr.shell, pr.ownerId, pr.isPlayer, null);
+        }
         continue;
       }
 
       if (closestTank && closestHit) {
-        // In multiplayer, the shooter is authoritative for its own shot hits
-        if (this.mode === 'multiplayer' && !pr.isPlayer && closestTank.isPlayer) {
-          continue;
-        }
-
         const distanceMeters = pr.distanceTraveledUnits * METERS_PER_UNIT;
-        const plate = closestTank.armor[closestHit.zone];
+        const component: ArmorComponent = closestHit.component;
+        const plate =
+          component === 'turret'
+            ? closestTank.turretArmor[closestHit.zone]
+            : closestTank.armor[closestHit.zone];
+
         const result = evaluateArmorHit({
           shell: pr.shell,
           distanceMeters,
           impactAngleDeg: closestHit.impactAngleDeg,
           plate,
           targetModules: closestTank.modules,
+          component,
+          spall: {
+            entryPos: closestHit.hitPoint,
+            shotDir: normalize(pr.vel),
+            tank: closestTank,
+          },
         });
 
-        if (this.mode === 'multiplayer' && pr.isPlayer && !closestTank.isPlayer && this.callbacks.onMpHit) {
-          this.callbacks.onMpHit({
-            zone: closestHit.zone,
-            hitPoint: { ...closestHit.hitPoint },
-            distanceMeters: Math.round(distanceMeters),
-            shellShortRu: pr.shell.shortRu,
-            shellNameRu: pr.shell.nameRu,
-            result,
-          });
-        }
+        const prevModules = { ...closestTank.modules };
 
-        // Apply ERA consumption
         if (result.eraTriggered && plate.eraCharges > 0) {
           plate.eraCharges = Math.max(0, plate.eraCharges - 1);
-          this.spawnSparks(closestHit.hitPoint, '#ffffff', 16);
+          this.effects.spawnSparks(closestHit.hitPoint, '#ffffff', 16);
           sound.playEraPop();
         }
 
-        // Apply armor integrity degradation
-        if (result.outcome === 'HE_SPLASH') {
-          plate.integrity = Math.max(0.68, plate.integrity - 0.05);
-        } else if (result.outcome === 'NON_PENETRATION') {
-          plate.integrity = Math.max(0.75, plate.integrity - 0.015);
-        } else if (result.outcome === 'PENETRATION') {
-          plate.integrity = Math.max(0.7, plate.integrity - 0.03);
-        }
+        this.degradePlateIntegrity(plate, result.outcome);
 
-        // Apply damage & modules
         if (result.hpDamage > 0) {
           closestTank.hp = Math.max(0, closestTank.hp - result.hpDamage);
           closestTank.hitFlashTimer = 0.14;
         }
-        if (result.moduleDamaged && result.moduleDamageAmount > 0) {
+        if (result.moduleHits && result.moduleHits.length > 0) {
+          for (const mh of result.moduleHits) {
+            const cur = closestTank.modules[mh.module];
+            closestTank.modules[mh.module] = Math.max(0, cur - mh.damage);
+          }
+        } else if (result.moduleDamaged && result.moduleDamageAmount > 0) {
           const cur = closestTank.modules[result.moduleDamaged];
           closestTank.modules[result.moduleDamaged] = Math.max(0, cur - result.moduleDamageAmount);
         }
 
-        // Visuals, sound & callouts
-        const labelPos = { x: closestHit.hitPoint.x, y: closestHit.hitPoint.y - 16 };
-        if (result.outcome === 'RICOCHET') {
-          sound.playRicochet();
-          this.spawnSparks(closestHit.hitPoint, '#38bdf8', 18);
-          this.spawnText(labelPos, `РИКОШЕТ ${result.totalImpactAngleDeg}°`, '#38bdf8');
-          if (pr.bounceCount < 1) {
-            const refl = reflect(normalize(pr.vel), closestHit.outwardNormalWorld);
-            const speed = len(pr.vel) * 0.55;
-            pr.pos = add(closestHit.hitPoint, scale(refl, 6));
-            pr.vel = scale(refl, speed);
-            pr.shell = createScaledShell(pr.shell, -pr.shell.basePenMm * 0.55, 0.5);
-            pr.isRicochet = true;
-            pr.bounceCount += 1;
-            pr.remainingLifeSec = Math.min(pr.remainingLifeSec, 0.9);
-            aliveProjectiles.push(pr);
-          }
-        } else if (result.outcome === 'ERA_BLOCKED') {
-          this.spawnSparks(closestHit.hitPoint, '#e2e8f0', 20);
-          this.spawnText(labelPos, 'ДЗ ПОГАСИЛА!', '#e2e8f0', `-${result.rawPenetrationMm - result.rolledPenetrationMm}мм`);
-        } else if (result.outcome === 'NON_PENETRATION') {
-          sound.playNonPen();
-          this.spawnSparks(closestHit.hitPoint, '#fbbf24', 11);
-          this.spawnText(labelPos, 'НЕПРОБИТИЕ', '#fbbf24', `${result.effectiveArmorMm}мм`);
-        } else if (result.outcome === 'HE_SPLASH') {
-          sound.playPenetration();
-          this.spawnExplosion(closestHit.hitPoint, '#fb923c', 18);
-          this.spawnText(
-            labelPos,
-            `ОСКОЛКИ -${result.hpDamage}`,
-            '#fb923c',
-            result.moduleDamaged ? MODULE_NAMES_RU[result.moduleDamaged] : undefined
+        this.applyImpactFeedback(result, closestHit.hitPoint, pr.isPlayer, closestTank.isPlayer);
+        this.checkModuleCriticalTransitions(closestTank, prevModules, closestHit.hitPoint);
+
+        if (result.outcome === 'RICOCHET' && pr.bounceCount < 1) {
+          const refl = reflect(normalize(pr.vel), closestHit.outwardNormalWorld);
+          const speed = len(pr.vel) * 0.55;
+          pr.pos = add(closestHit.hitPoint, scale(refl, 6));
+          pr.vel = scale(refl, speed);
+          pr.shell = createScaledShell(
+            pr.shell,
+            -pr.shell.basePenMm * 0.55,
+            0.5,
+            pr.shell.caliberMm
           );
-          if (pr.isPlayer || closestTank.isPlayer) this.screenShake = Math.max(this.screenShake, 4);
-        } else {
-          // PENETRATION
-          sound.playPenetration();
-          this.spawnExplosion(closestHit.hitPoint, '#ef4444', 20);
-          const subT = result.overmatchTier === 3
-            ? '3× КАЛИБР!'
-            : result.moduleDamaged
-              ? MODULE_NAMES_RU[result.moduleDamaged]
-              : undefined;
-          this.spawnText(labelPos, `ПРОБИТИЕ -${result.hpDamage}`, '#4ade80', subT);
-          if (pr.isPlayer || closestTank.isPlayer) this.screenShake = Math.max(this.screenShake, 6);
+          pr.isRicochet = true;
+          pr.bounceCount += 1;
+          pr.remainingLifeSec = Math.min(pr.remainingLifeSec, 0.9);
+          aliveProjectiles.push(pr);
         }
 
-        // Emit structured report for Ballistics Inspector
         const shooterName = pr.isPlayer
           ? this.player.nameRu
           : this.enemies.find((e) => e.id === pr.ownerId)?.nameRu ?? 'Противник';
         const report: HitReport = {
+          id: `rep_${this.reportSeq++}`,
           timestamp: Date.now(),
           shooterName,
           targetName: closestTank.nameRu,
           isPlayerShot: pr.isPlayer,
+          caliberMm: pr.shell.caliberMm,
           shellShortRu: pr.shell.shortRu,
           shellNameRu: pr.shell.nameRu,
           distanceMeters: Math.round(distanceMeters),
           result,
         };
-        if (pr.isPlayer || !this.lastReport) {
-          this.lastReport = report;
-          this.callbacks.onHitReport(report);
+        this.recordHitReport(report, closestTank.isPlayer);
+
+        if (pr.shell.type === 'HE' && pr.shell.splashRadius > 0) {
+          this.applyHeSplashAround(
+            closestHit.hitPoint,
+            pr.shell,
+            pr.ownerId,
+            pr.isPlayer,
+            closestTank.id
+          );
         }
 
-        // Handle tank destruction
-        if (closestTank.hp <= 0) {
+        if (closestTank.hp <= 0 && closestTank.alive) {
           this.handleTankDestroyed(closestTank);
         }
 
@@ -905,23 +1450,26 @@ export class GameEngine {
   private handleTankDestroyed(tank: TankEntity): void {
     tank.alive = false;
     sound.playExplosion();
-    this.spawnExplosion(tank.pos, '#f97316', 38);
-    this.screenShake = Math.max(this.screenShake, 10);
+    this.effects.spawnExplosion(tank.pos, '#f97316', 38);
+    this.effects.addShake(10);
 
     if (tank.isPlayer) {
       if (this.mode === 'sandbox') {
         tank.alive = true;
         tank.hp = tank.maxHp;
-        this.spawnText(tank.pos, 'ВОССТАНОВЛЕН', '#34d399');
-      } else {
-        this.gameOver = true;
-        this.callbacks.onGameOver(this.wave, this.kills);
+        tank.modules = { ammoRack: 100, engine: 100, gun: 100, tracks: 100 };
+        tank.fireTimer = 0;
+        tank.trackRepairTimer = 0;
+        this.effects.spawnText(tank.pos, 'ВОССТАНОВЛЕН', '#34d399');
+        return;
       }
+      this.gameOver = true;
+      this.callbacks.onGameOver(this.wave, this.kills);
       return;
     }
 
     if (this.mode === 'sandbox') {
-      this.spawnText(tank.pos, 'УНИЧТОЖЕНА · СБРОС', '#fbbf24');
+      this.effects.spawnText(tank.pos, 'УНИЧТОЖЕНА · СБРОС', '#fbbf24');
       setTimeout(() => {
         if (this.mode === 'sandbox' && this.enemies[0] && !this.enemies[0].alive) {
           this.spawnSandboxTarget();
@@ -931,10 +1479,9 @@ export class GameEngine {
       return;
     }
 
-    if (this.mode === 'multiplayer') {
-      this.gameOver = true;
-      this.callbacks.onMpMatchEnd?.(true);
-      return;
+    if (this.mode === 'combat') {
+      this.wrecks.push(createWreckFromTank(tank, `cwreck_${this.wreckSeq++}`));
+      if (this.wrecks.length > 8) this.wrecks.shift();
     }
 
     this.kills += 1;
@@ -951,7 +1498,7 @@ export class GameEngine {
     const p = this.player;
     const dir = { x: Math.cos(p.turretAngle), y: Math.sin(p.turretAngle) };
     const origin = add(p.pos, scale(dir, p.barrelLength + 4));
-    const maxDist = 1100;
+    const maxDist = 1400;
     const end = add(origin, scale(dir, maxDist));
 
     let bestT = 1;
@@ -959,6 +1506,7 @@ export class GameEngine {
     let bestNormal: Vec2 | null = null;
     let bestTarget: TankEntity | null = null;
     let bestZone: ArmorZone | null = null;
+    let bestComponent: ArmorComponent = 'hull';
     let bestAngleDeg = 0;
 
     for (const obs of this.obstacles) {
@@ -972,15 +1520,54 @@ export class GameEngine {
       }
     }
 
+    for (const wreck of this.wrecks) {
+      const h = intersectSegmentOBB(
+        origin,
+        end,
+        wreck.pos,
+        wreck.halfW,
+        wreck.halfH,
+        wreck.hullAngle
+      );
+      if (h && h.t < bestT) {
+        bestT = h.t;
+        bestPoint = h.hitPoint;
+        bestNormal = h.outwardNormalWorld;
+        bestTarget = null;
+        bestZone = null;
+      }
+    }
+
     for (const e of this.enemies) {
       if (!e.alive) continue;
-      const h = intersectSegmentOBB(origin, end, e.pos, e.halfW, e.halfH, e.hullAngle);
+      if (
+        this.mode === 'multiplayer' &&
+        this.pvpMode === 'teams' &&
+        !this.friendlyFire &&
+        e.team === p.team
+      ) {
+        continue;
+      }
+
+      const mouseOnHull = pointInOBB(this.mouseWorld, e.pos, e.halfW, e.halfH, e.hullAngle);
+      const mouseOnTurret = pointInOBB(
+        this.mouseWorld,
+        e.pos,
+        e.turretHalfW,
+        e.turretHalfH,
+        e.turretAngle
+      );
+      const filter: ArmorComponent | undefined =
+        mouseOnHull && !mouseOnTurret ? 'hull' : undefined;
+
+      const h = intersectSegmentTank(origin, end, e, { componentFilter: filter });
       if (h && h.t < bestT) {
         bestT = h.t;
         bestPoint = h.hitPoint;
         bestNormal = h.outwardNormalWorld;
         bestTarget = e;
         bestZone = h.zone;
+        bestComponent = h.component;
         bestAngleDeg = h.impactAngleDeg;
       }
     }
@@ -988,8 +1575,16 @@ export class GameEngine {
     let preview: AimPreview | null = null;
     if (bestTarget && bestZone) {
       const distMeters = len(sub(bestPoint, origin)) * METERS_PER_UNIT;
-      const shell = createScaledShell(SHELLS[p.selectedShell], p.penBonusMm, p.damageScale);
-      preview = previewAimShot(shell, distMeters, bestAngleDeg, bestTarget.armor[bestZone]);
+      const shell = resolveTankShell(
+        p,
+        p.selectedShell,
+        this.mode === 'multiplayer' || this.mode === 'sandbox' ? this.customRules : null
+      );
+      const plate =
+        bestComponent === 'turret'
+          ? bestTarget.turretArmor[bestZone]
+          : bestTarget.armor[bestZone];
+      preview = previewAimShot(shell, distMeters, bestAngleDeg, plate, bestComponent);
     }
 
     this.aimRay = {
@@ -999,68 +1594,5 @@ export class GameEngine {
       target: bestTarget,
       preview,
     };
-  }
-
-  private spawnSparks(pos: Vec2, color: string, count: number): void {
-    for (let i = 0; i < count; i++) {
-      const a = Math.random() * Math.PI * 2;
-      const spd = 70 + Math.random() * 220;
-      this.particles.push({
-        pos: { ...pos },
-        vel: { x: Math.cos(a) * spd, y: Math.sin(a) * spd },
-        life: 0.22 + Math.random() * 0.24,
-        maxLife: 0.46,
-        size: 2 + Math.random() * 2.5,
-        color,
-        glow: true,
-      });
-    }
-  }
-
-  private spawnExplosion(pos: Vec2, color: string, count: number): void {
-    for (let i = 0; i < count; i++) {
-      const a = Math.random() * Math.PI * 2;
-      const spd = 30 + Math.random() * 190;
-      this.particles.push({
-        pos: { ...pos },
-        vel: { x: Math.cos(a) * spd, y: Math.sin(a) * spd },
-        life: 0.28 + Math.random() * 0.42,
-        maxLife: 0.7,
-        size: 3 + Math.random() * 6,
-        color: i % 3 === 0 ? '#fef08a' : i % 3 === 1 ? color : '#374151',
-        glow: i % 3 !== 2,
-      });
-    }
-  }
-
-  private spawnText(pos: Vec2, text: string, color: string, subText?: string): void {
-    this.floatingTexts.push({
-      pos: { ...pos },
-      vel: { x: (Math.random() - 0.5) * 18, y: -42 },
-      text,
-      subText,
-      color,
-      life: 1.25,
-      maxLife: 1.25,
-    });
-  }
-
-  private updateParticles(dt: number): void {
-    this.particles = this.particles.filter((p) => {
-      p.life -= dt;
-      if (p.life <= 0) return false;
-      p.pos = add(p.pos, scale(p.vel, dt));
-      p.vel = scale(p.vel, 0.92);
-      return true;
-    });
-  }
-
-  private updateFloatingTexts(dt: number): void {
-    this.floatingTexts = this.floatingTexts.filter((f) => {
-      f.life -= dt;
-      if (f.life <= 0) return false;
-      f.pos = add(f.pos, scale(f.vel, dt));
-      return true;
-    });
   }
 }

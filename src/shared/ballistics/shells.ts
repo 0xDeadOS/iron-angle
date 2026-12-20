@@ -67,16 +67,25 @@ export const SHELLS: Record<ShellType, ShellSpec> = {
     spallFactor: 0.85,
     splashRadius: 55,
     color: '#f87171',
-    descriptionRu: 'Без рикошета, урон по броне и модулям',
+    descriptionRu: 'Без рикошета, сплеш-урон по броне и модулям',
   },
 };
 
 export const SHELL_ORDER: ShellType[] = ['AP', 'APCR', 'HEAT', 'HE'];
 
-export function createScaledShell(base: ShellSpec, penBonusMm = 0, damageScale = 1): ShellSpec {
+export function createScaledShell(
+  base: ShellSpec,
+  penBonusMm = 0,
+  damageScale = 1,
+  caliberMm?: number
+): ShellSpec {
+  const effectiveCaliber = caliberMm ?? base.caliberMm;
+  const splashScale = base.splashRadius > 0 ? effectiveCaliber / 105 : 1;
   return {
     ...base,
+    caliberMm: Math.max(20, Math.round(effectiveCaliber)),
     basePenMm: Math.max(10, Math.round(base.basePenMm + penBonusMm)),
     damage: Math.max(10, Math.round(base.damage * damageScale)),
+    splashRadius: base.splashRadius > 0 ? Math.max(20, Math.round(base.splashRadius * splashScale)) : 0,
   };
 }

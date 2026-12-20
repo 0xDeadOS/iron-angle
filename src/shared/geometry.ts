@@ -1,4 +1,4 @@
-import type { ArmorZone } from '../ballistics/types';
+import type { ArmorComponent, ArmorZone } from './ballistics/types';
 import type { Obstacle, Vec2 } from './types';
 
 export function add(a: Vec2, b: Vec2): Vec2 {
@@ -43,6 +43,53 @@ export function clampAngleRad(angle: number): number {
   while (a > Math.PI) a -= Math.PI * 2;
   while (a < -Math.PI) a += Math.PI * 2;
   return a;
+}
+
+export function lerp(from: number, to: number, t: number): number {
+  const k = Math.max(0, Math.min(1, t));
+  return from + (to - from) * k;
+}
+
+/**
+ * Interpolates between two angles along the shortest arc across ±π.
+ */
+export function lerpAngleRad(from: number, to: number, t: number): number {
+  const k = Math.max(0, Math.min(1, t));
+  const delta = clampAngleRad(to - from);
+  return clampAngleRad(from + delta * k);
+}
+
+/**
+ * Clamps a desired turret angle to [hullAngle - limit, hullAngle + limit] if limit is defined.
+ */
+export function clampTurretToLimit(
+  hullAngle: number,
+  turretAngle: number,
+  traverseLimitRad?: number
+): number {
+  if (traverseLimitRad === undefined) return clampAngleRad(turretAngle);
+  const rel = clampAngleRad(turretAngle - hullAngle);
+  const clamped = Math.max(-traverseLimitRad, Math.min(traverseLimitRad, rel));
+  return clampAngleRad(hullAngle + clamped);
+}
+
+export function pointInOBB(
+  point: Vec2,
+  center: Vec2,
+  halfW: number,
+  halfH: number,
+  angle: number
+): boolean {
+  const local = rotate(sub(point, center), -angle);
+  return Math.abs(local.x) <= halfW && Math.abs(local.y) <= halfH;
+}
+
+export function getZoneFacingPoint(point: Vec2, center: Vec2, angle: number): ArmorZone {
+  const local = rotate(sub(point, center), -angle);
+  if (Math.abs(local.x) >= Math.abs(local.y)) {
+    return local.x >= 0 ? 'front' : 'rear';
+  }
+  return local.y >= 0 ? 'right' : 'left';
 }
 
 export interface OBBHit {
@@ -145,6 +192,56 @@ export function intersectSegmentOBB(
   };
 }
 
+export interface TankHitboxShape {
+  pos: Vec2;
+  halfW: number;
+  halfH: number;
+  hullAngle: number;
+  turretHalfW: number;
+  turretHalfH: number;
+  turretAngle: number;
+}
+
+export interface TankSegmentHit extends OBBHit {
+  component: ArmorComponent;
+}
+
+/**
+ * Checks segment p0 -> p1 against turret OBB (oriented by turretAngle) and hull OBB (oriented by hullAngle).
+ * If the segment intersects the turret (unless componentFilter === 'hull'), returns the turret hit;
+ * otherwise returns the hull hit.
+ */
+export function intersectSegmentTank(
+  p0: Vec2,
+  p1: Vec2,
+  tank: TankHitboxShape,
+  options?: { componentFilter?: ArmorComponent }
+): TankSegmentHit | null {
+  const filter = options?.componentFilter;
+  if (filter !== 'hull') {
+    const turretHit = intersectSegmentOBB(
+      p0,
+      p1,
+      tank.pos,
+      tank.turretHalfW,
+      tank.turretHalfH,
+      tank.turretAngle
+    );
+    if (turretHit) {
+      return { ...turretHit, component: 'turret' };
+    }
+  }
+
+  if (filter !== 'turret') {
+    const hullHit = intersectSegmentOBB(p0, p1, tank.pos, tank.halfW, tank.halfH, tank.hullAngle);
+    if (hullHit) {
+      return { ...hullHit, component: 'hull' };
+    }
+  }
+
+  return null;
+}
+
 export interface RectHit {
   t: number;
   hitPoint: Vec2;
@@ -218,7 +315,6 @@ export function resolveCircleRect(pos: Vec2, radius: number, rect: Obstacle): Ve
   if (distSq >= radius * radius) return pos;
 
   if (distSq < 1e-6) {
-    // Inside rect: push out along nearest edge
     const left = pos.x - rect.x;
     const right = rect.x + rect.w - pos.x;
     const top = pos.y - rect.y;
@@ -236,4 +332,22 @@ export function resolveCircleRect(pos: Vec2, radius: number, rect: Obstacle): Ve
     x: pos.x + (dx / dist) * push,
     y: pos.y + (dy / dist) * push,
   };
+}
+
+export function resolveCircleOBB(
+  pos: Vec2,
+  radius: number,
+  center: Vec2,
+  halfW: number,
+  halfH: number,
+  angle: number
+): Vec2 {
+  const local = rotate(sub(pos, center), -angle);
+  const resolvedLocal = resolveCircleRect(local, radius, {
+    x: -halfW,
+    y: -halfH,
+    w: halfW * 2,
+    h: halfH * 2,
+  });
+  return add(center, rotate(resolvedLocal, angle));
 }

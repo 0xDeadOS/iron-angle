@@ -30,34 +30,48 @@
           <div class="stat-pill"><span class="stat-label">Враги</span><span id="stat-enemies">0</span></div>
         </div>
 
+        <div id="mp-stats" class="top-stats hidden">
+          <div class="stat-pill"><span class="stat-label">Время</span><span id="mp-stat-time">04:00</span></div>
+          <div class="stat-pill"><span class="stat-label" id="mp-stat-score-label">Счёт</span><span id="mp-stat-score">0 : 0</span></div>
+          <button id="btn-scoreboard" class="btn-chip" title="Таблица счёта [Tab]">Tab · Счёт</button>
+        </div>
+
         <div class="top-actions">
           <button id="btn-mute" class="btn-icon" title="Звук">🔊</button>
           <button id="btn-help" class="btn-icon" title="Управление">?</button>
         </div>
       </header>
 
+      <div id="kill-feed" class="kill-feed hidden"></div>
+
+      <div id="mp-respawn-banner" class="respawn-banner hidden">
+        Машина уничтожена · Возрождение через <strong id="mp-respawn-sec">4.0</strong> с
+      </div>
+
       <aside id="left-status" class="panel">
         <div class="panel-title">СТАТУС ТАНКА</div>
         <div class="hp-wrap">
           <div class="hp-header">
-            <span id="player-name">Т-72М</span>
+            <span id="player-name">Т-72М · 105мм</span>
             <span id="player-hp-text">950 / 950</span>
           </div>
           <div class="hp-bar"><div id="player-hp-fill" class="hp-fill"></div></div>
         </div>
 
+        <div id="player-status-flags" class="status-flags hidden"></div>
+
         <div class="armor-diagram">
           <div class="armor-row">
-            <span class="armor-tag front">ЛОБ</span>
-            <span id="armor-front-val" class="armor-val">110мм 55° · ДЗ 2/2</span>
+            <span class="armor-tag front">ЛОБ К/Б</span>
+            <span id="armor-front-val" class="armor-val">110/150мм · ДЗ 2/2</span>
           </div>
           <div class="armor-row">
             <span class="armor-tag side">БОРТ</span>
-            <span id="armor-side-val" class="armor-val">65мм 10°</span>
+            <span id="armor-side-val" class="armor-val">65/85мм</span>
           </div>
           <div class="armor-row">
             <span class="armor-tag rear">КОРМА</span>
-            <span id="armor-rear-val" class="armor-val">40мм 5°</span>
+            <span id="armor-rear-val" class="armor-val">40/50мм</span>
           </div>
         </div>
 
@@ -77,11 +91,21 @@
       <aside id="right-panel" class="panel">
         <div id="sandbox-controls" class="sandbox-box hidden">
           <div class="panel-title">УПРАВЛЕНИЕ ПОЛИГОНОМ</div>
-          <div class="target-classes">
+          <div class="sandbox-sublabel">Ваша машина (калибр):</div>
+          <div class="target-classes five">
+            <button class="btn-chip active" data-sb-player="player_mbt">ОБТ</button>
+            <button class="btn-chip" data-sb-player="enemy_light">ЛТ</button>
+            <button class="btn-chip" data-sb-player="enemy_medium">СТ</button>
+            <button class="btn-chip" data-sb-player="enemy_heavy">ТТ</button>
+            <button class="btn-chip" data-sb-player="enemy_td">ПТ</button>
+          </div>
+          <div class="sandbox-sublabel">Мишень:</div>
+          <div class="target-classes five">
             <button class="btn-chip" data-target="enemy_light">ЛТ</button>
             <button class="btn-chip active" data-target="enemy_medium">СТ</button>
             <button class="btn-chip" data-target="enemy_heavy">ТТ</button>
             <button class="btn-chip" data-target="enemy_td">ПТ</button>
+            <button class="btn-chip" data-target="player_mbt">ОБТ</button>
           </div>
           <div class="angle-control">
             <div class="angle-label">
@@ -94,12 +118,18 @@
             <button id="btn-sandbox-reset" class="btn-secondary">Сброс цели [R]</button>
             <button id="btn-sandbox-fire" class="btn-secondary">Ответный огонь: ВЫКЛ</button>
           </div>
+          <div class="sandbox-buttons">
+            <button id="btn-sandbox-xray" class="btn-secondary">[X] X-ray: ВЫКЛ</button>
+            <button id="btn-sandbox-heatmap" class="btn-secondary">[H] Теплокарта: ВЫКЛ</button>
+          </div>
+          <button id="btn-sandbox-pro" class="btn-primary">⚙ Редактор «Полигон Pro»</button>
         </div>
 
         <div class="inspector-box">
           <div class="panel-title">АНАЛИЗ ВЫСТРЕЛА</div>
+          <div id="insp-history" class="insp-history hidden"></div>
           <div id="inspector-empty" class="inspector-empty">
-            Наведите прицел на броню цели и сделайте выстрел, чтобы увидеть расчёт угла, приведенной брони и пробития.
+            Наведите прицел на башню или корпус цели и сделайте выстрел, чтобы увидеть расчёт угла, приведенной брони и пробития.
           </div>
           <div id="inspector-content" class="hidden">
             <div class="insp-header">
@@ -107,8 +137,10 @@
               <span id="insp-damage" class="insp-dmg">-240 HP</span>
             </div>
             <div class="insp-sub">
-              <span id="insp-target">М-44</span> · <span id="insp-zone">Лоб</span> · <span id="insp-shell">ББ</span> · <span id="insp-dist">180 м</span>
+              <span id="insp-target">М-44</span> · <span id="insp-component">Корпус</span> · <span id="insp-zone">Лоб</span> · <span id="insp-shell">ББ</span> · <span id="insp-dist">180 м</span>
             </div>
+
+            <canvas id="insp-cross-section" class="insp-cross-section" width="264" height="106"></canvas>
 
             <div class="insp-grid">
               <div class="insp-cell"><span class="k">Угол попадания</span><span id="insp-hangle" class="v">12°</span></div>
@@ -154,12 +186,14 @@
             <li><strong>W / S</strong> — движение вперёд и назад</li>
             <li><strong>A / D</strong> — поворот корпуса (ставьте танк «ромбом»!)</li>
             <li><strong>Мышь / ЛКМ</strong> — наведение башни и выстрел</li>
-            <li><strong>1 / 2 / 3 / 4</strong> — смена снарядов (ББ, БП, КС, ОФ)</li>
-            <li><strong>Space</strong> — ремкомплект (чинит модули и HP)</li>
+            <li><strong>1 / 2 / 3 / 4</strong> — смена снарядов (в бою 0.5× перезарядки)</li>
+            <li><strong>Space</strong> — ремкомплект (модули, пожар, гусеницы)</li>
+            <li><strong>X / H</strong> — рентген модулей (X-ray) и теплокарта брони</li>
+            <li><strong>Tab</strong> — таблица счёта в мультиплеере</li>
             <li><strong>Полигон: Q / E</strong> — вращать мишень, <strong>R</strong> — сбросить HP и ДЗ</li>
           </ul>
           <p class="help-note">
-            Правило 3 калибров: если калибр ББ/БП ≥ 3× толщины листа, рикошет невозможен. Динамическая защита (ДЗ) резко гасит КС-снаряды, а композит и экраны дают бонус против кумулятивных струй.
+            Остовы уничтоженных танков остаются на поле боя как реальные укрытия. В командном бою побеждает команда, уничтожившая соперника или захватившая центральную зону!
           </p>
           <button id="btn-close-help" class="btn-primary">Понятно</button>
         </div>
@@ -174,49 +208,248 @@
       </div>
 
       <div id="mp-modal" class="modal hidden">
-        <div class="modal-card">
-          <div class="modal-title">Мультиплеер 1×1</div>
-          <p class="modal-subtitle">Создайте комнату или введите код друга. Сервер: <code>npm run server</code></p>
+        <div class="modal-card xwide">
+          <div class="mp-modal-header">
+            <div>
+              <div class="modal-title">Сетевой бой (FFA и Команды)</div>
+              <p class="modal-subtitle">Серверно-авторитативная физика 30 Гц · До 10 игроков</p>
+            </div>
+            <div id="mp-status" class="mp-status">Не подключено</div>
+          </div>
 
-          <div class="mp-tank-picker">
-            <span class="mp-label">Ваша машина:</span>
-            <div class="target-classes">
-              <button class="btn-chip active" data-mp-tank="player_mbt">Т-72М</button>
-              <button class="btn-chip" data-mp-tank="enemy_medium">М-44</button>
-              <button class="btn-chip" data-mp-tank="enemy_heavy">КВ-9</button>
-              <button class="btn-chip" data-mp-tank="enemy_td">ПТ</button>
+          <div class="mp-profile-row">
+            <div class="mp-field">
+              <label for="mp-callsign">Позывной</label>
+              <input id="mp-callsign" type="text" maxlength="16" value="Танкист" autocomplete="off" />
+            </div>
+            <div class="mp-field grow">
+              <label>Ваша машина</label>
+              <div class="target-classes five">
+                <button class="btn-chip active" data-mp-tank="player_mbt">Т-72М (ОБТ)</button>
+                <button class="btn-chip" data-mp-tank="enemy_light">ЛТ-15 (ЛТ)</button>
+                <button class="btn-chip" data-mp-tank="enemy_medium">М-44 (СТ)</button>
+                <button class="btn-chip" data-mp-tank="enemy_heavy">КВ-9 (ТТ)</button>
+                <button class="btn-chip" data-mp-tank="enemy_td">Молот (ПТ)</button>
+              </div>
             </div>
           </div>
 
-          <div class="mp-actions">
-            <button id="btn-mp-create" class="btn-primary">Создать комнату</button>
-            <div class="mp-join-row">
-              <input id="mp-code-input" type="text" maxlength="4" placeholder="КОД" autocomplete="off" />
-              <button id="btn-mp-join" class="btn-secondary">Войти</button>
+          <div id="mp-browse-view" class="mp-grid">
+            <div class="mp-col">
+              <div class="mp-section-head">
+                <span>Открытые комнаты</span>
+                <button id="btn-mp-refresh" class="btn-chip">Обновить</button>
+              </div>
+              <div id="mp-rooms-list" class="mp-rooms-list">
+                <div class="mp-empty">Нет активных открытых комнат</div>
+              </div>
+              <div class="mp-join-row">
+                <input id="mp-code-input" type="text" maxlength="4" placeholder="КОД" autocomplete="off" />
+                <button id="btn-mp-join" class="btn-secondary">Войти по коду</button>
+              </div>
+            </div>
+
+            <div class="mp-col">
+              <div class="mp-section-head"><span>Создать комнату</span></div>
+              <div class="mp-form">
+                <input id="mp-room-name" type="text" maxlength="28" value="Тактический полигон" placeholder="Название комнаты" />
+                <div class="mp-form-row">
+                  <select id="mp-mode-select">
+                    <option value="ffa">FFA (Все против всех)</option>
+                    <option value="teams">Команды (N×N + Захват зоны)</option>
+                  </select>
+                  <select id="mp-map-select">
+                    <option value="industrial">Карта: Промзона</option>
+                    <option value="pass">Карта: Перевал</option>
+                    <option value="steppe">Карта: Открытый фронт (600м)</option>
+                  </select>
+                </div>
+                <div class="mp-form-row">
+                  <label class="mp-inline-label">
+                    Игроки:
+                    <select id="mp-max-players">
+                      <option value="2">2</option>
+                      <option value="4">4</option>
+                      <option value="6">6</option>
+                      <option value="8" selected>8</option>
+                      <option value="10">10</option>
+                    </select>
+                  </label>
+                  <label class="mp-check"><input id="mp-is-public" type="checkbox" checked /> Открытая</label>
+                </div>
+                <div class="mp-form-row">
+                  <label class="mp-check"><input id="mp-ffa-respawn" type="checkbox" checked /> Респаун (FFA)</label>
+                  <label class="mp-check"><input id="mp-friendly-fire" type="checkbox" /> Огонь по своим</label>
+                </div>
+                <div id="mp-custom-rules-info" class="mp-custom-badge hidden"></div>
+                <button id="btn-mp-create" class="btn-primary">Создать комнату</button>
+              </div>
             </div>
           </div>
 
-          <div id="mp-room-box" class="mp-room-box hidden">
-            <span>Код комнаты:</span>
-            <strong id="mp-room-code">----</strong>
-            <button id="btn-mp-copy" class="btn-chip">Копировать</button>
-          </div>
+          <div id="mp-room-view" class="mp-room-view hidden">
+            <div class="mp-room-box">
+              <div>
+                <strong id="mp-room-title">Комната</strong>
+                <div id="mp-room-meta" class="mp-room-meta">FFA · Промзона · 1/8</div>
+              </div>
+              <div class="mp-code-group">
+                <span>Код:</span>
+                <strong id="mp-room-code">----</strong>
+                <button id="btn-mp-copy" class="btn-chip">Копировать</button>
+              </div>
+            </div>
 
-          <div id="mp-status" class="mp-status">Не подключено</div>
+            <div id="mp-host-controls" class="mp-host-controls hidden">
+              <select id="mp-room-mode">
+                <option value="ffa">FFA (Все против всех)</option>
+                <option value="teams">Команды</option>
+              </select>
+              <select id="mp-room-map">
+                <option value="industrial">Промзона</option>
+                <option value="pass">Перевал</option>
+                <option value="steppe">Открытый фронт</option>
+              </select>
+              <label class="mp-check"><input id="mp-room-respawn" type="checkbox" /> Респаун FFA</label>
+              <label class="mp-check"><input id="mp-room-ff" type="checkbox" /> Свой огонь</label>
+              <button id="btn-mp-autobalance" class="btn-chip">Автобаланс</button>
+            </div>
+
+            <div id="mp-team-actions" class="mp-team-actions hidden">
+              <button id="btn-team-red" class="btn-chip team-red">Команда Красных</button>
+              <button id="btn-team-blue" class="btn-chip team-blue">Команда Синих</button>
+            </div>
+
+            <div id="mp-players-list" class="mp-players-list"></div>
+
+            <div class="modal-actions">
+              <button id="btn-mp-ready" class="btn-secondary">Готов</button>
+              <button id="btn-mp-start" class="btn-primary hidden">Начать бой</button>
+              <button id="btn-mp-leave-room" class="btn-secondary">Покинуть комнату</button>
+            </div>
+          </div>
 
           <div class="modal-actions">
-            <button id="btn-mp-close" class="btn-secondary">Назад в бой</button>
+            <button id="btn-mp-close" class="btn-secondary">Назад в одиночный бой</button>
           </div>
         </div>
       </div>
 
+      <div id="scoreboard-modal" class="modal hidden">
+        <div class="modal-card wide">
+          <div class="modal-title">Таблица боя</div>
+          <div id="scoreboard-body" class="scoreboard-table"></div>
+          <button id="btn-close-scoreboard" class="btn-secondary">Закрыть [Tab]</button>
+        </div>
+      </div>
+
       <div id="mp-end-modal" class="modal hidden">
-        <div class="modal-card">
+        <div class="modal-card wide">
           <div id="mp-end-title" class="modal-title">Победа!</div>
-          <p id="mp-end-sub" class="modal-subtitle">Соперник уничтожен</p>
+          <p id="mp-end-sub" class="modal-subtitle">Матч завершён</p>
+          <div id="mp-end-scoreboard" class="scoreboard-table"></div>
+          <div class="mp-rematch-row">
+            <select id="mp-vote-map">
+              <option value="industrial">Голос за карту: Промзона</option>
+              <option value="pass">Голос за карту: Перевал</option>
+              <option value="steppe">Голос за карту: Открытый фронт</option>
+            </select>
+            <span id="mp-rematch-status" class="mp-status"></span>
+          </div>
           <div class="modal-actions">
             <button id="btn-mp-rematch" class="btn-primary">Реванш</button>
+            <button id="btn-mp-return-lobby" class="btn-secondary hidden">В лобби комнаты</button>
             <button id="btn-mp-leave" class="btn-secondary">Выйти</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="pro-editor-modal" class="modal hidden">
+        <div class="modal-card xwide">
+          <div class="mp-modal-header">
+            <div>
+              <div class="modal-title">Редактор «Полигон Pro»</div>
+              <p class="modal-subtitle">Тонкая настройка брони мишени и снарядов · Экспорт / Приватные комнаты</p>
+            </div>
+            <span id="pro-status" class="mp-status ok"></span>
+          </div>
+
+          <div class="pro-top-row">
+            <label class="pro-label">
+              Пресет:
+              <select id="pro-preset-select"></select>
+            </label>
+            <label class="pro-label">
+              Название:
+              <input id="pro-rules-name" type="text" maxlength="32" value="Стандарт" />
+            </label>
+          </div>
+
+          <div class="mp-grid">
+            <div class="mp-col">
+              <div class="mp-section-head"><span>Броня мишени</span></div>
+              <div class="mp-form-row">
+                <select id="pro-armor-comp">
+                  <option value="hull">Корпус</option>
+                  <option value="turret">Башня</option>
+                </select>
+                <select id="pro-armor-zone">
+                  <option value="front">Лоб</option>
+                  <option value="left">Левый борт</option>
+                  <option value="right">Правый борт</option>
+                  <option value="rear">Корма</option>
+                </select>
+              </div>
+              <div class="pro-fields-grid">
+                <label>Номинал (мм)<input id="pro-armor-nom" type="number" min="10" max="450" /></label>
+                <label>Наклон (°)<input id="pro-armor-slope" type="number" min="0" max="80" /></label>
+                <label>Материал
+                  <select id="pro-armor-mat">
+                    <option value="RHA">RHA (сталь)</option>
+                    <option value="CAST">CAST (литая)</option>
+                    <option value="COMPOSITE">COMPOSITE</option>
+                  </select>
+                </label>
+                <label>Экран (мм)<input id="pro-armor-spaced" type="number" min="0" max="150" /></label>
+                <label>Заряды ДЗ<input id="pro-armor-era" type="number" min="0" max="6" /></label>
+              </div>
+            </div>
+
+            <div class="mp-col">
+              <div class="mp-section-head"><span>Снаряды</span></div>
+              <div class="mp-form-row">
+                <select id="pro-shell-select">
+                  <option value="AP">ББ (Бронебойный)</option>
+                  <option value="APCR">БП (Подкалиберный)</option>
+                  <option value="HEAT">КС (Кумулятивный)</option>
+                  <option value="HE">ОФ (Осколочно-фугасный)</option>
+                </select>
+              </div>
+              <div class="pro-fields-grid">
+                <label>Калибр (мм)<input id="pro-shell-cal" type="number" min="20" max="203" /></label>
+                <label>Скорость (м/с)<input id="pro-shell-vel" type="number" min="300" max="1900" /></label>
+                <label>Пробитие (мм)<input id="pro-shell-pen" type="number" min="10" max="450" /></label>
+                <label>Спад /100м<input id="pro-shell-drop" type="number" min="0" max="40" /></label>
+                <label>Нормал. (°)<input id="pro-shell-norm" type="number" min="0" max="15" /></label>
+                <label>Рикошет от (°)<input id="pro-shell-rico-start" type="number" min="40" max="88" /></label>
+                <label>Авторикош. (°)<input id="pro-shell-rico-auto" type="number" min="50" max="89" /></label>
+                <label>Урон (HP)<input id="pro-shell-dmg" type="number" min="40" max="900" /></label>
+              </div>
+            </div>
+          </div>
+
+          <div class="pro-json-wrap">
+            <label for="pro-json-area">Конфигурация JSON (импорт/экспорт)</label>
+            <textarea id="pro-json-area" rows="4" spellcheck="false"></textarea>
+          </div>
+
+          <div class="modal-actions">
+            <button id="btn-pro-apply" class="btn-primary">Применить на Полигоне</button>
+            <button id="btn-pro-attach-mp" class="btn-secondary">В приватную комнату</button>
+            <button id="btn-pro-export" class="btn-secondary">Экспорт JSON</button>
+            <button id="btn-pro-import" class="btn-secondary">Импорт JSON</button>
+            <button id="btn-pro-reset" class="btn-secondary">Сброс</button>
+            <button id="btn-pro-close" class="btn-secondary">Закрыть</button>
           </div>
         </div>
       </div>
