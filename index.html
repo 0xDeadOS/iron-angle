@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>IRON ANGLE — Тактический симулятор брони и пробития</title>
+  </head>
+  <body>
+    <div id="app">
+      <canvas id="game-canvas"></canvas>
+
+      <header id="top-bar" class="panel">
+        <div class="brand">
+          <span class="brand-mark">◈</span>
+          <div>
+            <div class="brand-title">IRON ANGLE</div>
+            <div class="brand-sub">Симулятор брони и пробития</div>
+          </div>
+        </div>
+
+        <div class="mode-switch" role="tablist" aria-label="Режим игры">
+          <button id="btn-mode-combat" class="btn-tab active" data-mode="combat">Бой</button>
+          <button id="btn-mode-sandbox" class="btn-tab" data-mode="sandbox">Полигон</button>
+          <button id="btn-mode-mp" class="btn-tab" data-mode="multiplayer">Мультиплеер</button>
+        </div>
+
+        <div id="combat-stats" class="top-stats">
+          <div class="stat-pill"><span class="stat-label">Волна</span><span id="stat-wave">1</span></div>
+          <div class="stat-pill"><span class="stat-label">Фраги</span><span id="stat-kills">0</span></div>
+          <div class="stat-pill"><span class="stat-label">Враги</span><span id="stat-enemies">0</span></div>
+        </div>
+
+        <div class="top-actions">
+          <button id="btn-mute" class="btn-icon" title="Звук">🔊</button>
+          <button id="btn-help" class="btn-icon" title="Управление">?</button>
+        </div>
+      </header>
+
+      <aside id="left-status" class="panel">
+        <div class="panel-title">СТАТУС ТАНКА</div>
+        <div class="hp-wrap">
+          <div class="hp-header">
+            <span id="player-name">Т-72М</span>
+            <span id="player-hp-text">950 / 950</span>
+          </div>
+          <div class="hp-bar"><div id="player-hp-fill" class="hp-fill"></div></div>
+        </div>
+
+        <div class="armor-diagram">
+          <div class="armor-row">
+            <span class="armor-tag front">ЛОБ</span>
+            <span id="armor-front-val" class="armor-val">110мм 55° · ДЗ 2/2</span>
+          </div>
+          <div class="armor-row">
+            <span class="armor-tag side">БОРТ</span>
+            <span id="armor-side-val" class="armor-val">65мм 10°</span>
+          </div>
+          <div class="armor-row">
+            <span class="armor-tag rear">КОРМА</span>
+            <span id="armor-rear-val" class="armor-val">40мм 5°</span>
+          </div>
+        </div>
+
+        <div class="modules-grid">
+          <div id="mod-ammoRack" class="mod-badge ok"><span>БК</span><small>100%</small></div>
+          <div id="mod-engine" class="mod-badge ok"><span>ДВ</span><small>100%</small></div>
+          <div id="mod-gun" class="mod-badge ok"><span>ОР</span><small>100%</small></div>
+          <div id="mod-tracks" class="mod-badge ok"><span>ГУС</span><small>100%</small></div>
+        </div>
+
+        <button id="btn-repair" class="btn-secondary">
+          <span>[Space] Ремкомплект</span>
+          <span id="repair-cd">Готов</span>
+        </button>
+      </aside>
+
+      <aside id="right-panel" class="panel">
+        <div id="sandbox-controls" class="sandbox-box hidden">
+          <div class="panel-title">УПРАВЛЕНИЕ ПОЛИГОНОМ</div>
+          <div class="target-classes">
+            <button class="btn-chip" data-target="enemy_light">ЛТ</button>
+            <button class="btn-chip active" data-target="enemy_medium">СТ</button>
+            <button class="btn-chip" data-target="enemy_heavy">ТТ</button>
+            <button class="btn-chip" data-target="enemy_td">ПТ</button>
+          </div>
+          <div class="angle-control">
+            <div class="angle-label">
+              <span>Угол цели (Q / E)</span>
+              <span id="sandbox-angle-val">0°</span>
+            </div>
+            <input id="sandbox-angle-slider" type="range" min="-180" max="180" value="180" />
+          </div>
+          <div class="sandbox-buttons">
+            <button id="btn-sandbox-reset" class="btn-secondary">Сброс цели [R]</button>
+            <button id="btn-sandbox-fire" class="btn-secondary">Ответный огонь: ВЫКЛ</button>
+          </div>
+        </div>
+
+        <div class="inspector-box">
+          <div class="panel-title">АНАЛИЗ ВЫСТРЕЛА</div>
+          <div id="inspector-empty" class="inspector-empty">
+            Наведите прицел на броню цели и сделайте выстрел, чтобы увидеть расчёт угла, приведенной брони и пробития.
+          </div>
+          <div id="inspector-content" class="hidden">
+            <div class="insp-header">
+              <span id="insp-outcome" class="outcome-badge pen">ПРОБИТИЕ</span>
+              <span id="insp-damage" class="insp-dmg">-240 HP</span>
+            </div>
+            <div class="insp-sub">
+              <span id="insp-target">М-44</span> · <span id="insp-zone">Лоб</span> · <span id="insp-shell">ББ</span> · <span id="insp-dist">180 м</span>
+            </div>
+
+            <div class="insp-grid">
+              <div class="insp-cell"><span class="k">Угол попадания</span><span id="insp-hangle" class="v">12°</span></div>
+              <div class="insp-cell"><span class="k">Наклон брони</span><span id="insp-slope" class="v">50°</span></div>
+              <div class="insp-cell"><span class="k">Суммарный угол</span><span id="insp-total-angle" class="v">51°</span></div>
+              <div class="insp-cell"><span class="k">Нормализация</span><span id="insp-norm" class="v">-5°</span></div>
+              <div class="insp-cell"><span class="k">Номинал</span><span id="insp-nominal" class="v">85 мм</span></div>
+              <div class="insp-cell"><span class="k">Приведенная</span><span id="insp-effective" class="v accent">122 мм</span></div>
+            </div>
+
+            <div class="pen-compare">
+              <div class="pen-compare-labels">
+                <span>Пробитие: <strong id="insp-pen-val">168 мм</strong></span>
+                <span>Броня: <strong id="insp-eff-val">122 мм</strong></span>
+              </div>
+              <div class="pen-bar-track">
+                <div id="insp-pen-bar" class="pen-bar-fill"></div>
+                <div id="insp-armor-marker" class="armor-marker"></div>
+              </div>
+            </div>
+
+            <div id="insp-tags" class="insp-tags"></div>
+            <div id="insp-module" class="insp-module hidden"></div>
+          </div>
+        </div>
+      </aside>
+
+      <div id="bottom-bar" class="panel">
+        <div id="shell-selector" class="shell-selector"></div>
+        <div class="reload-wrap">
+          <div class="reload-label">
+            <span>Перезарядка</span>
+            <span id="reload-text">Готов</span>
+          </div>
+          <div class="reload-bar"><div id="reload-fill" class="reload-fill"></div></div>
+        </div>
+      </div>
+
+      <div id="help-modal" class="modal hidden">
+        <div class="modal-card">
+          <div class="modal-title">Управление и механики</div>
+          <ul class="help-list">
+            <li><strong>W / S</strong> — движение вперёд и назад</li>
+            <li><strong>A / D</strong> — поворот корпуса (ставьте танк «ромбом»!)</li>
+            <li><strong>Мышь / ЛКМ</strong> — наведение башни и выстрел</li>
+            <li><strong>1 / 2 / 3 / 4</strong> — смена снарядов (ББ, БП, КС, ОФ)</li>
+            <li><strong>Space</strong> — ремкомплект (чинит модули и HP)</li>
+            <li><strong>Полигон: Q / E</strong> — вращать мишень, <strong>R</strong> — сбросить HP и ДЗ</li>
+          </ul>
+          <p class="help-note">
+            Правило 3 калибров: если калибр ББ/БП ≥ 3× толщины листа, рикошет невозможен. Динамическая защита (ДЗ) резко гасит КС-снаряды, а композит и экраны дают бонус против кумулятивных струй.
+          </p>
+          <button id="btn-close-help" class="btn-primary">Понятно</button>
+        </div>
+      </div>
+
+      <div id="wave-modal" class="modal hidden">
+        <div class="modal-card wide">
+          <div id="wave-modal-title" class="modal-title">Волна зачищена!</div>
+          <p class="modal-subtitle">Выберите улучшение перед следующей волной</p>
+          <div id="upgrade-cards" class="upgrade-cards"></div>
+        </div>
+      </div>
+
+      <div id="mp-modal" class="modal hidden">
+        <div class="modal-card">
+          <div class="modal-title">Мультиплеер 1×1</div>
+          <p class="modal-subtitle">Создайте комнату или введите код друга. Сервер: <code>npm run server</code></p>
+
+          <div class="mp-tank-picker">
+            <span class="mp-label">Ваша машина:</span>
+            <div class="target-classes">
+              <button class="btn-chip active" data-mp-tank="player_mbt">Т-72М</button>
+              <button class="btn-chip" data-mp-tank="enemy_medium">М-44</button>
+              <button class="btn-chip" data-mp-tank="enemy_heavy">КВ-9</button>
+              <button class="btn-chip" data-mp-tank="enemy_td">ПТ</button>
+            </div>
+          </div>
+
+          <div class="mp-actions">
+            <button id="btn-mp-create" class="btn-primary">Создать комнату</button>
+            <div class="mp-join-row">
+              <input id="mp-code-input" type="text" maxlength="4" placeholder="КОД" autocomplete="off" />
+              <button id="btn-mp-join" class="btn-secondary">Войти</button>
+            </div>
+          </div>
+
+          <div id="mp-room-box" class="mp-room-box hidden">
+            <span>Код комнаты:</span>
+            <strong id="mp-room-code">----</strong>
+            <button id="btn-mp-copy" class="btn-chip">Копировать</button>
+          </div>
+
+          <div id="mp-status" class="mp-status">Не подключено</div>
+
+          <div class="modal-actions">
+            <button id="btn-mp-close" class="btn-secondary">Назад в бой</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="mp-end-modal" class="modal hidden">
+        <div class="modal-card">
+          <div id="mp-end-title" class="modal-title">Победа!</div>
+          <p id="mp-end-sub" class="modal-subtitle">Соперник уничтожен</p>
+          <div class="modal-actions">
+            <button id="btn-mp-rematch" class="btn-primary">Реванш</button>
+            <button id="btn-mp-leave" class="btn-secondary">Выйти</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="gameover-modal" class="modal hidden">
+        <div class="modal-card">
+          <div class="modal-title danger">Машина уничтожена</div>
+          <p id="gameover-stats" class="modal-subtitle">Волна 1 · Уничтожено: 0</p>
+          <div class="modal-actions">
+            <button id="btn-restart" class="btn-primary">Начать заново</button>
+            <button id="btn-go-sandbox" class="btn-secondary">На полигон</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
