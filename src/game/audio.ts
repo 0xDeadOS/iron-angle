@@ -123,6 +123,24 @@ class SoundEngine {
     osc.stop(now + 0.6);
   }
 
+  public playAmmoRackExplosion(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    this.playNoise(0.75, 650, 0.38);
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(135, now);
+    osc.frequency.exponentialRampToValueAtTime(18, now + 0.72);
+    gain.gain.setValueAtTime(0.32, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.75);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.78);
+  }
+
   private playNoise(duration: number, cutoffHz: number, volume: number): void {
     const ctx = this.ctx;
     if (!ctx) return;

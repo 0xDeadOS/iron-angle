@@ -1,0 +1,37 @@
+services:
+  iron-angle:
+    build: .
+    container_name: iron-angle-server
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 3001
+      HOST: 0.0.0.0
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      MAX_ROOMS: ${MAX_ROOMS:-100}
+    ports:
+      - "3001:3001"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3001/health"]
+      interval: 20s
+      timeout: 4s
+      retries: 3
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: iron-angle-tls
+    profiles: ["tls"]
+    restart: unless-stopped
+    depends_on:
+      - iron-angle
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

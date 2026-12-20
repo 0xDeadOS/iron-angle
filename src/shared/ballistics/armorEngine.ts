@@ -1,13 +1,17 @@
+import { traceSpallCone } from './spallCone';
 import type {
   AimPreview,
   AimVerdict,
+  ArmorComponent,
   ArmorMaterial,
   ArmorPlate,
   ArmorZone,
   ImpactContext,
+  ModuleHitDetail,
   ModuleType,
   PenetrationResult,
   ShellSpec,
+  SpallRayRecord,
 } from './types';
 
 export const MATERIAL_MULTIPLIERS: Record<ArmorMaterial, number> = {
@@ -72,23 +76,54 @@ export function computeEffectiveArmorMm(
   return Math.round(armor);
 }
 
-function pickModuleForZone(zone: ArmorZone, rng: () => number): ModuleType {
+function getCandidateModules(zone: ArmorZone, component: ArmorComponent): ModuleType[] {
+  if (component === 'turret') {
+    if (zone === 'front') return ['gun', 'ammoRack'];
+    return ['ammoRack', 'gun'];
+  }
+  if (zone === 'front') return ['gun', 'ammoRack', 'tracks'];
+  if (zone === 'rear') return ['engine', 'ammoRack'];
+  return ['tracks', 'ammoRack', 'engine'];
+}
+
+function pickModuleForZone(
+  zone: ArmorZone,
+  component: ArmorComponent,
+  targetModules: Record<ModuleType, number>,
+  rng: () => number
+): ModuleType | null {
+  const candidates = getCandidateModules(zone, component);
   const r = rng();
-  if (zone === 'front') {
-    return r < 0.65 ? 'gun' : 'ammoRack';
+  let preferred: ModuleType;
+
+  if (component === 'turret') {
+    if (zone === 'front') preferred = r < 0.68 ? 'gun' : 'ammoRack';
+    else preferred = r < 0.68 ? 'ammoRack' : 'gun';
+  } else if (zone === 'front') {
+    preferred = r < 0.55 ? 'gun' : r < 0.85 ? 'ammoRack' : 'tracks';
+  } else if (zone === 'rear') {
+    preferred = r < 0.72 ? 'engine' : 'ammoRack';
+  } else {
+    preferred = r < 0.55 ? 'tracks' : r < 0.85 ? 'ammoRack' : 'engine';
   }
-  if (zone === 'rear') {
-    return r < 0.72 ? 'engine' : 'ammoRack';
+
+  if (targetModules[preferred] > 0) {
+    return preferred;
   }
-  // left / right sides
-  return r < 0.55 ? 'tracks' : 'ammoRack';
+
+  // Fallback to another intact module in this area
+  for (const mod of candidates) {
+    if (targetModules[mod] > 0) return mod;
+  }
+  return null;
 }
 
 export function evaluateArmorHit(
   ctx: ImpactContext,
   rng: () => number = Math.random
 ): PenetrationResult {
-  const { shell, distanceMeters, impactAngleDeg, plate } = ctx;
+  const { shell, distanceMeters, impactAngleDeg, plate, targetModules } = ctx;
+  const component: ArmorComponent = ctx.component ?? 'hull';
   const horizontalAngleDeg = clamp(Math.abs(impactAngleDeg), 0, 89.9);
   const totalImpactAngleDeg = combineAnglesDeg(horizontalAngleDeg, plate.slopeDeg);
   const overmatchTier = computeOvermatchTier(shell, plate.nominalMm);
@@ -111,6 +146,7 @@ export function evaluateArmorHit(
     if (totalImpactAngleDeg >= shell.autoRicochetDeg) {
       return {
         outcome: 'RICOCHET',
+        component,
         zone: plate.zone,
         nominalArmorMm: plate.nominalMm,
         plateSlopeDeg: plate.slopeDeg,
@@ -136,6 +172,7 @@ export function evaluateArmorHit(
       if (rng() < ricochetChance) {
         return {
           outcome: 'RICOCHET',
+          component,
           zone: plate.zone,
           nominalArmorMm: plate.nominalMm,
           plateSlopeDeg: plate.slopeDeg,
@@ -170,7 +207,6 @@ export function evaluateArmorHit(
     } else if (shell.type === 'AP' || shell.type === 'APCR') {
       penAfterEra = rawPenetrationMm * 0.78; // -22% penetration vs ERA
     }
-    // HE triggers ERA too but still evaluates splash normally
   }
 
   // 4. Penetration roll (±8%)
@@ -184,14 +220,40 @@ export function evaluateArmorHit(
     const hpDamage = Math.round(shell.damage * dmgVariance);
     let moduleDamaged: ModuleType | null = null;
     let moduleDamageAmount = 0;
+    let moduleHits: ModuleHitDetail[] | undefined;
+    let spallConeAngleDeg: number | undefined;
+    let spallRays: SpallRayRecord[] | undefined;
 
-    if (rng() < 0.35 + shell.spallFactor * 0.45) {
-      moduleDamaged = pickModuleForZone(plate.zone, rng);
-      moduleDamageAmount = Math.round(24 + rng() * 22);
+    if (ctx.spall) {
+      const residualPenMm = Math.max(25, rolledPenetrationMm - effectiveArmorMm);
+      const spallTrace = traceSpallCone(
+        ctx.spall.entryPos,
+        ctx.spall.shotDir,
+        shell,
+        residualPenMm,
+        ctx.spall.tank,
+        rng,
+        component
+      );
+      spallConeAngleDeg = spallTrace.coneSpreadDeg;
+      spallRays = spallTrace.rays;
+      if (spallTrace.moduleHits.length > 0) {
+        moduleHits = spallTrace.moduleHits;
+        moduleDamaged = spallTrace.moduleHits[0].module;
+        moduleDamageAmount = spallTrace.moduleHits[0].damage;
+      }
+    } else if (rng() < 0.38 + shell.spallFactor * 0.45) {
+      moduleDamaged = pickModuleForZone(plate.zone, component, targetModules, rng);
+      if (moduleDamaged) {
+        const volatileBonus = targetModules.ammoRack > 0 && targetModules.ammoRack <= 35 ? 8 : 0;
+        moduleDamageAmount = Math.round(28 + rng() * 26 + volatileBonus);
+        moduleHits = [{ module: moduleDamaged, damage: moduleDamageAmount }];
+      }
     }
 
     return {
       outcome: 'PENETRATION',
+      component,
       zone: plate.zone,
       nominalArmorMm: plate.nominalMm,
       plateSlopeDeg: plate.slopeDeg,
@@ -207,11 +269,14 @@ export function evaluateArmorHit(
       hpDamage,
       moduleDamaged,
       moduleDamageAmount,
+      moduleHits,
+      spallConeAngleDeg,
+      spallRays,
       ricochetAngleDeg: null,
     };
   }
 
-  // 6. HE Splash on non-penetration
+  // 6. HE Splash on non-penetration direct hit
   if (shell.type === 'HE') {
     const hpDamage = Math.max(
       15,
@@ -219,13 +284,18 @@ export function evaluateArmorHit(
     );
     let moduleDamaged: ModuleType | null = null;
     let moduleDamageAmount = 0;
-    if (rng() < 0.65) {
-      moduleDamaged = rng() < 0.55 ? 'tracks' : 'gun';
-      moduleDamageAmount = Math.round(18 + rng() * 18);
+    if (rng() < 0.68) {
+      const candidate: ModuleType = rng() < 0.55 ? 'tracks' : 'gun';
+      const alt: ModuleType = candidate === 'tracks' ? 'gun' : 'tracks';
+      moduleDamaged = targetModules[candidate] > 0 ? candidate : targetModules[alt] > 0 ? alt : null;
+      if (moduleDamaged) {
+        moduleDamageAmount = Math.round(20 + rng() * 20);
+      }
     }
 
     return {
       outcome: 'HE_SPLASH',
+      component,
       zone: plate.zone,
       nominalArmorMm: plate.nominalMm,
       plateSlopeDeg: plate.slopeDeg,
@@ -249,6 +319,7 @@ export function evaluateArmorHit(
   const eraCausedBlock = eraTriggered && shell.type === 'HEAT' && rolledRawNoEra >= effectiveArmorMm;
   return {
     outcome: eraCausedBlock ? 'ERA_BLOCKED' : 'NON_PENETRATION',
+    component,
     zone: plate.zone,
     nominalArmorMm: plate.nominalMm,
     plateSlopeDeg: plate.slopeDeg,
@@ -268,11 +339,91 @@ export function evaluateArmorHit(
   };
 }
 
+export function evaluateHeSplash(
+  shell: ShellSpec,
+  distanceUnits: number,
+  plate: ArmorPlate,
+  rng: () => number = Math.random,
+  component: ArmorComponent = 'hull',
+  targetModules?: Record<ModuleType, number>
+): PenetrationResult {
+  const effectiveArmorMm = computeEffectiveArmorMm(plate, shell, plate.slopeDeg);
+  const rawPenetrationMm = Math.round(shell.basePenMm);
+
+  if (shell.splashRadius <= 0 || distanceUnits > shell.splashRadius) {
+    return {
+      outcome: 'NON_PENETRATION',
+      component,
+      zone: plate.zone,
+      nominalArmorMm: plate.nominalMm,
+      plateSlopeDeg: plate.slopeDeg,
+      horizontalAngleDeg: 0,
+      totalImpactAngleDeg: plate.slopeDeg,
+      normalizationAppliedDeg: 0,
+      effectiveAngleDeg: plate.slopeDeg,
+      effectiveArmorMm,
+      rawPenetrationMm,
+      rolledPenetrationMm: rawPenetrationMm,
+      overmatchTier: 0,
+      eraTriggered: false,
+      hpDamage: 0,
+      moduleDamaged: null,
+      moduleDamageAmount: 0,
+      ricochetAngleDeg: null,
+    };
+  }
+
+  const falloff = clamp(1 - Math.max(0, distanceUnits) / shell.splashRadius, 0, 1);
+  const armorFactor = clamp(1 - plate.nominalMm / 280, 0.18, 1);
+  const variance = 0.92 + rng() * 0.16;
+  const hpDamage = Math.max(
+    8,
+    Math.round(shell.damage * 0.42 * Math.pow(falloff, 1.1) * armorFactor * variance)
+  );
+
+  let moduleDamaged: ModuleType | null = null;
+  let moduleDamageAmount = 0;
+  if (rng() < 0.25 + falloff * 0.55) {
+    const preferred: ModuleType = rng() < 0.65 ? 'tracks' : 'gun';
+    const alt: ModuleType = preferred === 'tracks' ? 'gun' : 'tracks';
+    if (!targetModules || targetModules[preferred] > 0) {
+      moduleDamaged = preferred;
+    } else if (targetModules[alt] > 0) {
+      moduleDamaged = alt;
+    }
+    if (moduleDamaged) {
+      moduleDamageAmount = Math.max(8, Math.round((12 + rng() * 20) * (0.4 + 0.6 * falloff)));
+    }
+  }
+
+  return {
+    outcome: 'HE_SPLASH',
+    component,
+    zone: plate.zone,
+    nominalArmorMm: plate.nominalMm,
+    plateSlopeDeg: plate.slopeDeg,
+    horizontalAngleDeg: 0,
+    totalImpactAngleDeg: plate.slopeDeg,
+    normalizationAppliedDeg: 0,
+    effectiveAngleDeg: plate.slopeDeg,
+    effectiveArmorMm,
+    rawPenetrationMm,
+    rolledPenetrationMm: rawPenetrationMm,
+    overmatchTier: 0,
+    eraTriggered: false,
+    hpDamage,
+    moduleDamaged,
+    moduleDamageAmount,
+    ricochetAngleDeg: null,
+  };
+}
+
 export function previewAimShot(
   shell: ShellSpec,
   distanceMeters: number,
   horizontalAngleDeg: number,
-  plate: ArmorPlate
+  plate: ArmorPlate,
+  component: ArmorComponent = 'hull'
 ): AimPreview {
   const hAngle = clamp(Math.abs(horizontalAngleDeg), 0, 89.9);
   const totalImpactAngleDeg = combineAnglesDeg(hAngle, plate.slopeDeg);
@@ -306,7 +457,9 @@ export function previewAimShot(
   }
 
   return {
+    component,
     zone: plate.zone,
+    caliberMm: shell.caliberMm,
     distanceMeters: Math.round(distanceMeters),
     horizontalAngleDeg: Math.round(hAngle),
     totalImpactAngleDeg: Math.round(totalImpactAngleDeg),
